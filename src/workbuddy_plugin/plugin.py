@@ -58,7 +58,6 @@ from .headers import (
     refresh_headers,
 )
 from .payload import (
-    OFFICIAL_CLI_PROMPT,
     apply_official_prompt,
     apply_prompt_guard,
     normalize_reasoning_effort,
@@ -199,15 +198,44 @@ class WorkBuddyPlugin(ProviderPlugin):
             settings_sections=[
                 SettingsSectionSpec(
                     id="prompts",
-                    title="提示词与指纹",
+                    title="提示词防护与阻断词",
+                    description="对齐 WorkBuddy2oapi 现网策略：官方提示词注入、句段阻断删除与可选前置字符。截断与前置同时开启时固定先截断再前置。",
                     fields=[
                         FieldHint(name="sanitize_blacklist_fingerprints", label="清洗 Claude Code 指纹特征", input_type="boolean"),
-                        FieldHint(name="official_prompt_cn", label="CN 注入官方 CLI 系统提示词", input_type="boolean"),
-                        FieldHint(name="official_prompt_global", label="Global 注入官方 CLI 系统提示词", input_type="boolean"),
+                        FieldHint(name="official_prompt_cn", label="CN 注入官方系统提示词", input_type="boolean"),
+                        FieldHint(
+                            name="official_prompt_cn_text",
+                            label="CN 官方提示词正文",
+                            description="默认使用现网配置：You are CodeBuddy Code.",
+                            input_type="textarea",
+                        ),
+                        FieldHint(name="official_prompt_global", label="Global 注入官方系统提示词", input_type="boolean"),
+                        FieldHint(
+                            name="official_prompt_global_text",
+                            label="Global 官方提示词正文",
+                            description="国际版上游要求 messages[0] 为 system；默认与国内版相同。",
+                            input_type="textarea",
+                        ),
                         FieldHint(name="prompt_guard_prepend_enabled", label="Prompt Guard 前置字符", input_type="boolean"),
                         FieldHint(name="prompt_guard_prepend_text", label="前置文本", input_type="text"),
-                        FieldHint(name="prompt_guard_truncate_enabled", label="Prompt Guard 句段删除", input_type="boolean"),
-                        FieldHint(name="prompt_guard_truncate_patterns", label="删除句段列表", input_type="tags"),
+                        FieldHint(
+                            name="prompt_guard_truncate_enabled",
+                            label="启用阻断词 / 句段删除",
+                            description="删除命中的固定句段，其余文字原样保留；匹配为字面量且大小写不敏感。",
+                            input_type="boolean",
+                        ),
+                        FieldHint(
+                            name="prompt_guard_truncate_scope",
+                            label="阻断范围",
+                            description="填写 all 删除全部命中，或 first 只删除整段会话的第一处。",
+                            input_type="text",
+                        ),
+                        FieldHint(
+                            name="prompt_guard_truncate_patterns",
+                            label="阻断词 / 删除句段列表",
+                            description="默认引入 DeepSeek Harness 指纹句段，可继续追加。",
+                            input_type="tags",
+                        ),
                     ],
                 ),
                 SettingsSectionSpec(
@@ -501,13 +529,18 @@ class WorkBuddyPlugin(ProviderPlugin):
             obj["context_window"] = meta["context"]
         if getattr(cfg, "sanitize_blacklist_fingerprints", True):
             sanitize_messages(obj["messages"])
-        if (glb and getattr(cfg, "official_prompt_global", True)) or (
-            not glb and getattr(cfg, "official_prompt_cn", False)
+        official_prompt = ""
+        if hasattr(cfg, "official_prompt_for"):
+            official_prompt = cfg.official_prompt_for(global_region=glb)
+        elif (glb and getattr(cfg, "official_prompt_global", True)) or (
+            not glb and getattr(cfg, "official_prompt_cn", True)
         ):
-            apply_official_prompt(obj, OFFICIAL_CLI_PROMPT)
+            official_prompt = "You are CodeBuddy Code."
+        if official_prompt:
+            apply_official_prompt(obj, official_prompt)
         apply_prompt_guard(
             obj,
-            truncate_enabled=bool(getattr(cfg, "prompt_guard_truncate_enabled", False)),
+            truncate_enabled=bool(getattr(cfg, "prompt_guard_truncate_enabled", True)),
             truncate_scope=str(getattr(cfg, "prompt_guard_truncate_scope", "all")),
             truncate_patterns=list(getattr(cfg, "prompt_guard_truncate_patterns", [])),
             prepend_enabled=bool(getattr(cfg, "prompt_guard_prepend_enabled", False)),

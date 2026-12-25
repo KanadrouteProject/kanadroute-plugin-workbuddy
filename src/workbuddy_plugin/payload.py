@@ -5,12 +5,6 @@ from __future__ import annotations
 import re
 from typing import Any
 
-OFFICIAL_CLI_PROMPT = (
-    "You are CodeBuddy Code.\n\n"
-    "You are an interactive CLI tool that helps users with software engineering tasks. "
-    "Use the instructions below and the tools available to you to assist the user."
-)
-
 EFFORT_RANK = {"off": 0, "minimal": 1, "low": 2, "medium": 3, "high": 4, "xhigh": 5, "max": 6}
 _SANITIZE_HDR_RE = re.compile(r"(?i)x-anthropic-billing-header:[^;\n]*;?\s*")
 _SANITIZE_KV_RE = re.compile(r"(?i)\bcc_[a-z0-9_]+=[^;\n]*;?\s*")
@@ -106,22 +100,164 @@ def sanitize_messages(messages: list[Any]) -> None:
                     p["text"] = sanitize_text(p["text"])
 
 
-def apply_official_prompt(obj: dict[str, Any], text: str) -> None:
+def apply_official_prompt(obj: dict[str, Any], text: str) -> bool:
+    """Insert the official system prompt at the front of the conversation.
+
+    Skip when a system message already contains the prompt, so retries stay idempotent.
+    If the first message is a different system prompt, prepend the official text so
+    ``messages[0]`` remains system.
+    """
     prompt = (text or "").strip()
     if not prompt:
-        return
-    messages = obj.setdefault("messages", [])
-    marker = prompt[:60]
-    for m in messages:
-        if isinstance(m, dict) and m.get("role") == "system":
-            c = m.get("content")
-            if isinstance(c, str) and (c.startswith(prompt) or marker in c):
-                return
-    if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
-        c = messages[0].get("content")
-        messages[0]["content"] = f"{prompt}\n\n{c}" if isinstance(c, str) and c.strip() else prompt
-    else:
-        messages.insert(0, {"role": "system", "content": prompt})
+        return False
+    messages = obj.get("messages")
+    if not isinstance(messages, list):
+        obj["messages"] = [{"role": "system", "content": prompt}]
+        return True
+
+    marker = prompt[:80]
+    for item in messages:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("role") or "").strip().lower() != "system":
+            continue
+        content = item.get("content")
+        if isinstance(content, str) and (content.startswith(prompt) or marker in content):
+            return False
+
+    first = messages[0] if messages else None
+    if isinstance(first, dict) and str(first.get("role") or "").strip().lower() == "system":
+        content = first.get("content")
+        if isinstance(content, str) and content.strip():
+            first["content"] = prompt + "\n\n" + content
+            return True
+        first["content"] = prompt
+        return True
+
+    messages.insert(0, {"role": "system", "content": prompt})
+    return True
+
+
+def _truncate_text(text: str, patterns: tuple[str, ...], only_first: bool) -> tuple[str, int]:
+    if not text or not patterns:
+        return text, 0
+    hits = 0
+    for pat in patterns:
+        if not pat:
+            continue
+        spans = [m.span() for m in re.finditer(re.escape(pat), text, re.IGNORECASE)]
+        if not spans:
+            continue
+        if only_first:
+            start, end = spans[0]
+            return text[:start] + text[end:], hits + 1
+        for start, end in reversed(spans):
+            text = text[:start] + text[end:]
+            hits += 1
+    return text, hits
+
+
+def _truncate_part(part: Any, patterns: tuple[str, ...], only_first: bool) -> tuple[Any, int]:
+    if not isinstance(part, dict):
+        return part, 0
+    if part.get("type") not in (None, "text"):
+        return part, 0
+    body = part.get("text")
+    if not isinstance(body, str):
+        return part, 0
+    new_body, hits = _truncate_text(body, patterns, only_first)
+    if hits:
+        part["text"] = new_body
+    return part, hits
+
+
+def _truncate_content(content: Any, patterns: tuple[str, ...], only_first: bool) -> tuple[Any, int]:
+    if isinstance(content, str):
+        return _truncate_text(content, patterns, only_first)
+    if isinstance(content, list):
+        hits = 0
+        for part in content:
+            if only_first and hits:
+                break
+            _, n = _truncate_part(part, patterns, only_first)
+            hits += n
+        return content, hits
+    return content, 0
+
+
+def _blank_to_space(content: Any) -> Any:
+    if isinstance(content, str) and not content.strip():
+        return " "
+    if isinstance(content, list):
+        for part in content:
+            if isinstance(part, dict) and part.get("type") in (None, "text"):
+                body = part.get("text")
+                if isinstance(body, str) and not body.strip():
+                    part["text"] = " "
+    return content
+
+
+def apply_truncate(
+    obj: dict[str, Any],
+    *,
+    truncate_scope: str,
+    truncate_patterns: list[str] | tuple[str, ...],
+) -> int:
+    messages = obj.get("messages")
+    if not isinstance(messages, list):
+        return 0
+    patterns = tuple(p for p in truncate_patterns if isinstance(p, str) and p)
+    if not patterns:
+        return 0
+    only_first = truncate_scope == "first"
+    total = 0
+    for message in messages:
+        if not isinstance(message, dict) or "content" not in message:
+            continue
+        if only_first and total:
+            break
+        new_content, hits = _truncate_content(message["content"], patterns, only_first)
+        if hits:
+            message["content"] = _blank_to_space(new_content)
+            total += hits
+    return total
+
+
+def apply_prepend(obj: dict[str, Any], prepend_text: str) -> bool:
+    messages = obj.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return False
+    text = prepend_text or ""
+    if not text:
+        return False
+
+    first = messages[0]
+    if not isinstance(first, dict):
+        return False
+    content = first.get("content")
+
+    if isinstance(content, str):
+        if content.startswith(text):
+            return False
+        first["content"] = text + content
+        return True
+
+    if isinstance(content, list):
+        for part in content:
+            if isinstance(part, dict) and part.get("type") in (None, "text"):
+                body = part.get("text")
+                if isinstance(body, str):
+                    if body.startswith(text):
+                        return False
+                    part["text"] = text + body
+                    return True
+        content.insert(0, {"type": "text", "text": text})
+        return True
+
+    if content is None:
+        first["content"] = text
+        return True
+    return False
 
 
 def apply_prompt_guard(
@@ -134,53 +270,7 @@ def apply_prompt_guard(
     prepend_text: str,
 ) -> None:
     """Fixed order: truncate -> prepend (so prepend always sits at byte 0)."""
-    messages = obj.get("messages")
-    if not isinstance(messages, list):
-        return
     if truncate_enabled and truncate_patterns:
-        only_first = truncate_scope == "first"
-        hits = 0
-        for m in messages:
-            if only_first and hits:
-                break
-            if not isinstance(m, dict) or "content" not in m:
-                continue
-            c = m["content"]
-            if isinstance(c, str):
-                for pat in truncate_patterns:
-                    if not pat:
-                        continue
-                    c, n = re.subn(re.escape(pat), "", c, count=1 if only_first else 0, flags=re.IGNORECASE)
-                    hits += n
-                    if only_first and hits:
-                        break
-                m["content"] = c if c.strip() else " "
-            elif isinstance(c, list):
-                for p in c:
-                    if only_first and hits:
-                        break
-                    if isinstance(p, dict) and p.get("type") in (None, "text") and isinstance(p.get("text"), str):
-                        t = p["text"]
-                        for pat in truncate_patterns:
-                            if not pat:
-                                continue
-                            t, n = re.subn(re.escape(pat), "", t, count=1 if only_first else 0, flags=re.IGNORECASE)
-                            hits += n
-                            if only_first and hits:
-                                break
-                        p["text"] = t if t.strip() else " "
-
-    if prepend_enabled and prepend_text and messages:
-        first = messages[0]
-        if isinstance(first, dict):
-            c = first.get("content")
-            if isinstance(c, str):
-                if not c.startswith(prepend_text):
-                    first["content"] = prepend_text + c
-            elif isinstance(c, list):
-                for p in c:
-                    if isinstance(p, dict) and p.get("type") in (None, "text") and isinstance(p.get("text"), str):
-                        if not p["text"].startswith(prepend_text):
-                            p["text"] = prepend_text + p["text"]
-                        return
-                c.insert(0, {"type": "text", "text": prepend_text})
+        apply_truncate(obj, truncate_scope=truncate_scope, truncate_patterns=truncate_patterns)
+    if prepend_enabled and prepend_text:
+        apply_prepend(obj, prepend_text)

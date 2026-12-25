@@ -1,6 +1,6 @@
 # Kanadroute 示例插件：WorkBuddy / CodeBuddy
 
-腾讯 CodeBuddy（国内版）与 WorkBuddy AI（国际版）双区域插件。支持两阶段 OAuth 授权、防 10085 计费头伪装、Prompt Guard、官方 CLI 提示词注入、6004 模型冷却、每日签到及国内版猫猫旅行。
+腾讯 CodeBuddy（国内版）与 WorkBuddy AI（国际版）双区域插件。支持两阶段 OAuth 授权、防 10085 计费头伪装、提示词防护与阻断词删除、官方系统提示词注入、6004 模型冷却、每日签到及国内版猫猫旅行。
 
 独立仓库：[KanadrouteProject/kanadroute-plugin-workbuddy](https://github.com/KanadrouteProject/kanadroute-plugin-workbuddy)
 
@@ -11,6 +11,7 @@
 - 账号导入/导出、积分查询、每日签到；国内版支持猫猫旅行
 - 插件图标：根目录 `icon.svg`（来自 CodeBuddy 国内官网 Logo）
 - 侧边栏工作区：WorkBuddy / CodeBuddy 账号页
+- 提示词防护：默认注入 `You are CodeBuddy Code.`，并删除 DeepSeek Harness 指纹阻断句段
 
 ## 安装到 Kanadroute
 
@@ -31,5 +32,6 @@ uv run kanadroute plugin pack . -o dist/workbuddy-1.0.0.zip
 2. 按区域完成两阶段 OAuth 授权并添加账号。
 3. 可执行「每日签到」「查询积分」「保活刷新」；「猫猫旅行」仅国内版 `cn` 可用。
 4. 插件会处理 6004 模型冷却，并按账号区域过滤专属动作。
+5. 在插件配置的「提示词防护与阻断词」中可开关官方提示词、改写正文，并维护阻断句段列表。默认策略与 WorkBuddy2oapi 现网配置一致：国内/国际均注入官方提示词，阻断词删除开启，范围为 `all`。
 
 主项目与开发文档见 [KanadrouteProject/Kanadroute](https://github.com/KanadrouteProject/Kanadroute)。
