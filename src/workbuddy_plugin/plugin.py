@@ -1,0 +1,1049 @@
+"""WorkBuddy / CodeBuddy ProviderPlugin implementation (CN & Global dual-region)."""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+import uuid
+from collections.abc import AsyncIterator
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from kanadroute_sdk import (
+    AccountActionSpec,
+    AccountContext,
+    ActionResult,
+    AuthFlowPollResult,
+    AuthFlowSession,
+    AuthFlowSpec,
+    BuiltinColumnSpec,
+    BuiltinPagePayload,
+    BuiltinPageSpec,
+    BuiltinStatSpec,
+    CanonicalChatRequest,
+    DetailSection,
+    ExportedCredentialFile,
+    FieldHint,
+    HttpClientProfile,
+    ImportedAccountBundle,
+    ModelDescriptor,
+    PluginManifest,
+    PluginUISchema,
+    PreparedRequest,
+    ProviderPlugin,
+    QuotaBucket,
+    QuotaSnapshot,
+    RefreshOutcome,
+    RefreshPolicy,
+    ScheduledJobSpec,
+    SettingsSectionSpec,
+    StreamEvent,
+    StreamEventKind,
+    UpstreamError,
+    UpstreamErrorKind,
+    UsageData,
+)
+from pydantic import BaseModel
+
+from .catalog import split_region_prefix
+from .config import WorkBuddyConfig
+from .headers import (
+    GLOBAL_CLIENT_UA,
+    anonymous_headers,
+    billing_headers,
+    chat_headers,
+    cn_model_headers,
+    is_global_account,
+    refresh_headers,
+)
+from .payload import (
+    OFFICIAL_CLI_PROMPT,
+    apply_official_prompt,
+    apply_prompt_guard,
+    normalize_reasoning_effort,
+    normalize_roles,
+    normalize_tool_choice,
+    sanitize_messages,
+)
+
+AUTH_PREFIX = "/plugin"
+LOGIN_TOKEN_PENDING_CODE = 11217
+LOGIN_ACCOUNT_PENDING_CODE = 12151
+SESSION_DEAD_CODE = 12153
+FINGERPRINT_CODE = 10085
+_CN_QUOTA_CODES = frozenset({14001, 14012, 14013, 14014, 14018, 14019, 14022, 14023, 14024})
+_SESSION_DEAD_FIELD_RE = re.compile(r'"code"\s*:\s*"?12153"?(?![0-9])')
+_MODEL_RATE_LIMIT_RE = re.compile(r'"code"\s*:\s*"?6004"?')
+_SOFT_RATE_RESET_RE = re.compile(r"将在 (.+?) 重置")
+_CST_TZ = timezone(timedelta(hours=8))
+
+_HARD_MARKERS = (
+    "insufficient credit", "no credit", "credit exhausted", "out of credit",
+    "quota exceeded", "quota exhaust", "payment required", "积分不足", "额度不足",
+    "余额不足", "积分用完", "额度用尽",
+)
+_AUTH_403_MARKERS = (
+    "invalid access token", "access token expired", "invalid token", "token expired",
+    "credential expired", "not authenticated", "unauthenticated", "authentication failed",
+    "登录已过期", "凭证过期", "凭证已失效", "令牌过期", "令牌无效", "鉴权失败",
+)
+
+
+def _next_4am_epoch() -> float:
+    now = datetime.now()
+    target = now.replace(hour=4, minute=0, second=0, microsecond=0)
+    if target <= now:
+        target += timedelta(days=1)
+    return target.timestamp()
+
+
+def _parse_reset_epoch(text: str) -> float | None:
+    m = _SOFT_RATE_RESET_RE.search(text)
+    if not m:
+        return None
+    raw = m.group(1).strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            dt = datetime.strptime(raw, fmt).replace(tzinfo=_CST_TZ)
+            return dt.timestamp()
+        except ValueError:
+            continue
+    return None
+
+
+def _business_code(obj: Any) -> int:
+    if isinstance(obj, dict):
+        err = obj.get("error")
+        if isinstance(err, dict):
+            data = err.get("data")
+            if isinstance(data, dict) and str(data.get("code", "")).isdigit():
+                return int(data["code"])
+            if str(err.get("code", "")).isdigit():
+                return int(err["code"])
+        if str(obj.get("code", "")).isdigit():
+            return int(obj["code"])
+    return 0
+
+
+def _package_remain_used(p: dict[str, Any]) -> tuple[int, int, int]:
+    cs = int(p.get("CycleCapacitySize") or 0)
+    if cs > 0:
+        rem = max(0, min(cs, int(p.get("CycleCapacityRemain") or 0)))
+        used = max(cs - rem, int(p.get("CycleCapacityUsed") or 0))
+        if used > cs - rem and cs >= used:
+            rem = cs - used
+        return rem, used, cs
+    rem = max(0, int(p.get("CapacityRemain") or 0))
+    size = int(p.get("CapacitySize") or 0)
+    used = int(p.get("CapacityUsed") or 0)
+    if used == 0 and size > rem:
+        used = size - rem
+    return rem, used, size
+
+
+class WorkBuddyPlugin(ProviderPlugin):
+    """Dual-region Tencent CodeBuddy (CN) & WorkBuddy AI (Global) plugin."""
+
+    def __init__(self, manifest: PluginManifest) -> None:
+        super().__init__(manifest)
+        self._login_sessions: dict[str, dict[str, Any]] = {}
+        self._dynamic_meta: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def get_config_model(self) -> type[BaseModel]:
+        return WorkBuddyConfig
+
+    def get_http_profile(self) -> HttpClientProfile:
+        return HttpClientProfile(http2=True, connect_timeout=15.0, read_timeout=300.0, write_timeout=60.0)
+
+    def get_refresh_policy(self) -> RefreshPolicy:
+        return RefreshPolicy(single_attempt=False, skew_seconds=300, auto_keepalive=True, keepalive_interval_seconds=3600)
+
+    def get_free_model_patterns(self) -> list[str]:
+        cfg = self.ctx.get_config() if self.ctx else WorkBuddyConfig()
+        return list(getattr(cfg, "free_models", []))
+
+    def is_free_model(self, model_id: str) -> bool:
+        _, bare = split_region_prefix(model_id)
+        cfg = self.ctx.get_config() if self.ctx else WorkBuddyConfig()
+        return bare.lower() in {m.lower() for m in getattr(cfg, "free_models", [])}
+
+    def get_ui_schema(self) -> PluginUISchema:
+        return PluginUISchema(
+            auth_flows=[
+                AuthFlowSpec(
+                    id="oauth_login",
+                    label="外链 OAuth 授权登录",
+                    description="支持国内版 (CodeBuddy CN) 与国际版 (WorkBuddy AI) 两阶段轮询授权及重登恢复",
+                    kind="device_poll",
+                    supports_reauth=True,
+                    regions=["cn", "global"],
+                )
+            ],
+            import_formats=[
+                AuthFlowSpec(
+                    id="workbuddy_json",
+                    label="导入 workbuddy-*.json",
+                    description="兼容嵌套与旧版扁平 JSON 凭证",
+                    kind="file_upload",
+                    accept=".json",
+                )
+            ],
+            supports_export=True,
+            account_actions=[
+                AccountActionSpec(id="checkin", label="每日签到", supports_single=True, supports_batch=True, icon="calendar-check"),
+                AccountActionSpec(id="travel", label="猫猫旅行", description="仅国内版 CN 支持领养/派出/领奖", supports_single=True, supports_batch=True, region_filter="cn", icon="cat"),
+                AccountActionSpec(id="credits", label="查询积分", supports_single=True, supports_batch=True, icon="coins"),
+                AccountActionSpec(id="refresh", label="保活刷新", supports_single=True, supports_batch=True, icon="refresh-cw"),
+            ],
+            settings_sections=[
+                SettingsSectionSpec(
+                    id="prompts",
+                    title="提示词与指纹",
+                    fields=[
+                        FieldHint(name="sanitize_blacklist_fingerprints", label="清洗 Claude Code 指纹特征", input_type="boolean"),
+                        FieldHint(name="official_prompt_cn", label="CN 注入官方 CLI 系统提示词", input_type="boolean"),
+                        FieldHint(name="official_prompt_global", label="Global 注入官方 CLI 系统提示词", input_type="boolean"),
+                        FieldHint(name="prompt_guard_prepend_enabled", label="Prompt Guard 前置字符", input_type="boolean"),
+                        FieldHint(name="prompt_guard_prepend_text", label="前置文本", input_type="text"),
+                        FieldHint(name="prompt_guard_truncate_enabled", label="Prompt Guard 句段删除", input_type="boolean"),
+                        FieldHint(name="prompt_guard_truncate_patterns", label="删除句段列表", input_type="tags"),
+                    ],
+                ),
+                SettingsSectionSpec(
+                    id="schedule",
+                    title="调度与免费白名单",
+                    fields=[
+                        FieldHint(name="free_models", label="免费模型白名单（豁免自动冷却）", input_type="tags"),
+                        FieldHint(name="checkin_enabled_cn", label="CN 自动签到", input_type="boolean"),
+                        FieldHint(name="checkin_enabled_global", label="Global 自动签到", input_type="boolean"),
+                        FieldHint(name="checkin_cron", label="签到 Cron (Asia/Shanghai)", input_type="cron"),
+                        FieldHint(name="auto_travel_after_checkin", label="CN 签到后自动推进猫猫旅行", input_type="boolean"),
+                        FieldHint(name="keepalive_enabled", label="启用每日保活刷新", input_type="boolean"),
+                        FieldHint(name="keepalive_cron", label="保活 Cron (Asia/Shanghai)", input_type="cron"),
+                    ],
+                ),
+            ],
+            builtin_pages=[
+                BuiltinPageSpec(
+                    id="accounts",
+                    label="WorkBuddy 账号",
+                    title="WorkBuddy / CodeBuddy 账号工作台",
+                    description="管理国内版 (CN) 与国际版 (Global) 双区账号、积分额度、每日签到与 CN 专属猫猫旅行",
+                    icon="cat",
+                    kind="accounts",
+                    show_in_sidebar=True,
+                    sidebar_order=10,
+                    show_health_card=True,
+                    show_region_filter=True,
+                    show_jobs_card=True,
+                    columns=[
+                        BuiltinColumnSpec(key="region", label="区域", format="badge"),
+                        BuiltinColumnSpec(key="email", label="邮箱 / 标识", format="text"),
+                        BuiltinColumnSpec(key="credits_remaining", label="剩余积分", format="number", align="right"),
+                        BuiltinColumnSpec(key="last_checkin", label="每日签到", format="badge"),
+                        BuiltinColumnSpec(key="extras.travel_summary", label="猫猫旅行 (CN)", format="badge"),
+                        BuiltinColumnSpec(key="extras.region_policy", label="区域策略", format="text"),
+                    ],
+                    inline_actions=["checkin", "travel", "credits", "refresh"],
+                    toolbar_actions=["checkin", "travel", "credits", "refresh"],
+                    banner="支持 CN / Global 双区独立调度与免费模型冷却豁免；保活刷新绝不清除重登锁定标记。",
+                )
+            ],
+        )
+
+    async def get_builtin_page_data(
+        self,
+        page_id: str,  # noqa: ARG002
+        accounts: list[AccountContext],
+    ) -> BuiltinPagePayload:
+        cn_count = sum(1 for a in accounts if not is_global_account(a))
+        glb_count = len(accounts) - cn_count
+        total_credits = sum(float(a.state.get("credits_remaining") or 0) for a in accounts)
+        free_list = self.get_free_model_patterns()
+        row_extras: dict[str, dict[str, Any]] = {}
+        for a in accounts:
+            glb = is_global_account(a)
+            travel_state = a.state.get("last_travel") or a.state.get("travel_status")
+            row_extras[a.id] = {
+                "travel_summary": "仅 CN 支持" if glb else (str(travel_state) if travel_state else "待巡检"),
+                "region_policy": "国际版 · WorkBuddy AI" if glb else "国内版 · CodeBuddy",
+            }
+        sections: list[DetailSection] = []
+        if free_list:
+            sections.append(
+                DetailSection(
+                    id="free_models",
+                    title="免费模型白名单（豁免自动冷却）",
+                    kind="badge_list",
+                    data=free_list,
+                )
+            )
+        return BuiltinPagePayload(
+            stats=[
+                BuiltinStatSpec(id="cn", label="国内版 (CN) 账号", value=str(cn_count), description="支持每日签到与猫猫旅行"),
+                BuiltinStatSpec(id="global", label="国际版 (Global) 账号", value=str(glb_count), description="独立 WorkBuddy AI 区域调度"),
+                BuiltinStatSpec(id="credits", label="累计剩余积分", value=f"{total_credits:,.0f}", description="来自最近一次积分探测"),
+                BuiltinStatSpec(id="free", label="免费模型白名单", value=str(len(free_list)), description="额度耗尽仍可服务白名单模型"),
+            ],
+            sections=sections,
+            row_extras=row_extras,
+        )
+
+    def _chat_base(self, glb: bool) -> str:
+        cfg = self.ctx.get_config() if self.ctx else WorkBuddyConfig()
+        return str(cfg.chat_base_global if glb else cfg.chat_base_cn).rstrip("/")
+
+    def _billing_base(self, glb: bool) -> str:
+        cfg = self.ctx.get_config() if self.ctx else WorkBuddyConfig()
+        return str(cfg.billing_base_global if glb else cfg.billing_base_cn).rstrip("/")
+
+    def resolve_model_alias(self, requested_id: str) -> tuple[str, str | None] | None:
+        reg, bare = split_region_prefix(requested_id)
+        if reg in ("cn", "global"):
+            return f"{reg}:{bare}", reg
+        return None
+
+    async def fetch_models(
+        self,
+        account: AccountContext | None,
+        *,
+        region: str = "cn",
+        force: bool = False,  # noqa: ARG002
+    ) -> list[ModelDescriptor]:
+        if account is None or self.ctx is None:
+            return []
+        glb = region == "global"
+        if glb:
+            url = f"{self._chat_base(True)}/console/enterprises/personal/models"
+            try:
+                resp = await self.ctx.http_client.get(
+                    url,
+                    headers={
+                        "Authorization": f"Bearer {account.secrets.get('access_token', '')}",
+                        "Accept": "application/json",
+                        "Origin": "https://www.workbuddy.ai",
+                        "Referer": "https://www.workbuddy.ai/",
+                        "User-Agent": GLOBAL_CLIENT_UA,
+                    },
+                )
+                if resp.status_code != 200:
+                    return []
+                env = resp.json()
+                if not isinstance(env, dict) or env.get("code") != 0:
+                    return []
+                data = env.get("data") or {}
+                models_raw = data.get("models") or []
+                agents_raw = data.get("agents") or []
+                cli_ids: list[str] = []
+                for ag in agents_raw:
+                    if isinstance(ag, dict) and ag.get("name") == "cli" and isinstance(ag.get("models"), list):
+                        cli_ids = [str(x) for x in ag["models"] if isinstance(x, str) and x]
+                        break
+                by_id: dict[str, dict[str, Any]] = {}
+                ordered: list[str] = []
+                for m in models_raw:
+                    if not isinstance(m, dict):
+                        continue
+                    mid = str(m.get("id") or "").strip()
+                    if not mid:
+                        continue
+                    by_id[mid] = m
+                    ordered.append(mid)
+                selected = cli_ids or ordered
+                out: list[ModelDescriptor] = []
+                for mid in dict.fromkeys(selected):
+                    m = by_id.get(mid)
+                    if not m or m.get("disabled"):
+                        continue
+                    effs = [
+                        str(e)
+                        for e in ((m.get("reasoning") or {}).get("supportedEfforts") or [])
+                        if isinstance(e, str)
+                    ]
+                    ctx_win = int(m.get("maxInputTokens") or 0) or None
+                    max_out = int(m.get("maxOutputTokens") or 0) or None
+                    self._dynamic_meta[("global", mid)] = {"efforts": effs, "context": ctx_win}
+                    out.append(
+                        ModelDescriptor(
+                            id=f"global:{mid}",
+                            display_name=str(m.get("name") or mid),
+                            region="global",
+                            context_window=ctx_win,
+                            max_output_tokens=max_out,
+                            supports_tools=True,
+                            supports_reasoning=bool(effs),
+                            reasoning_efforts=effs,
+                            is_free_model=self.is_free_model(mid),
+                            description=str(m.get("descriptionZh") or m.get("descriptionEn") or m.get("description") or ""),
+                            aliases=[mid],
+                        )
+                    )
+                return out
+            except Exception:
+                return []
+
+        # CN region: dynamically fetch product config and optional enterprise model catalog (zero hardcoded defaults)
+        base = self._chat_base(False)
+        headers = cn_model_headers(account)
+        product: dict[str, Any] = {}
+        try:
+            resp = await self.ctx.http_client.get(f"{base}/v3/config", headers=headers)
+            if resp.status_code == 200:
+                parsed = resp.json()
+                if isinstance(parsed, dict):
+                    product = parsed
+        except Exception:
+            pass
+
+        enterprise: list[Any] = []
+        eid = str(account.secrets.get("enterprise_id") or "")
+        if re.fullmatch(r"[A-Za-z0-9_-]+", eid):
+            try:
+                resp = await self.ctx.http_client.get(
+                    f"{base}/console/enterprises/{eid}/config/models",
+                    headers=headers,
+                )
+                if resp.status_code == 200:
+                    parsed = resp.json()
+                    if isinstance(parsed, list):
+                        enterprise = parsed
+            except Exception:
+                pass
+
+        by_id_cn: dict[str, dict[str, Any]] = {}
+        selected_cn: list[str] = []
+        agents = product.get("agents")
+        if isinstance(agents, list):
+            for ag in agents:
+                if isinstance(ag, dict) and ag.get("name") == "cli" and isinstance(ag.get("models"), list):
+                    selected_cn = [str(mid) for mid in ag["models"] if isinstance(mid, str) and mid]
+                    break
+        models_cn = product.get("models")
+        for rows, add_chat_tags in ((models_cn, False), (enterprise, True)):
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                mid = str(row.get("id") or "").strip()
+                if not mid:
+                    continue
+                by_id_cn[mid] = {**by_id_cn.get(mid, {}), **row}
+                tags = row.get("tags")
+                if not selected_cn and not add_chat_tags:
+                    selected_cn.append(mid)
+                elif add_chat_tags and isinstance(tags, list) and "chat" in tags and mid not in selected_cn:
+                    selected_cn.insert(0, mid)
+        if not selected_cn:
+            selected_cn = list(by_id_cn.keys())
+
+        out_cn: list[ModelDescriptor] = []
+        for mid in dict.fromkeys(selected_cn):
+            m = by_id_cn.get(mid)
+            if not m or m.get("disabled"):
+                continue
+            effs_raw = (m.get("reasoning") or {}).get("supportedEfforts") if isinstance(m.get("reasoning"), dict) else None
+            effs = [str(v) for v in effs_raw if isinstance(v, str)] if isinstance(effs_raw, (list, tuple)) else []
+            ctx_win = int(m.get("maxInputTokens") or 0) or None
+            max_out = int(m.get("maxOutputTokens") or 0) or None
+            self._dynamic_meta[("cn", mid)] = {"efforts": effs, "context": ctx_win}
+            out_cn.append(
+                ModelDescriptor(
+                    id=f"cn:{mid}",
+                    display_name=str(m.get("name") or mid),
+                    region="cn",
+                    context_window=ctx_win,
+                    max_output_tokens=max_out,
+                    supports_tools=True,
+                    supports_reasoning=bool(effs),
+                    reasoning_efforts=effs,
+                    is_free_model=self.is_free_model(mid),
+                    description=str(m.get("descriptionZh") or m.get("descriptionEn") or m.get("description") or ""),
+                    aliases=[mid],
+                )
+            )
+        return out_cn
+
+    async def prepare_request(
+        self, account: AccountContext, req: CanonicalChatRequest
+    ) -> PreparedRequest:
+        cfg = self.ctx.get_config() if self.ctx else WorkBuddyConfig()
+        glb = is_global_account(account)
+        region = "global" if glb else "cn"
+        _, bare_model = split_region_prefix(req.model)
+        meta = self._dynamic_meta.get((region, bare_model))
+
+        obj: dict[str, Any] = {
+            "model": bare_model,
+            "messages": [dict(m) for m in req.messages],
+            "stream": True,
+        }
+        if req.tools:
+            obj["tools"] = req.tools
+        if req.tool_choice is not None:
+            obj["tool_choice"] = req.tool_choice
+        if req.temperature is not None:
+            obj["temperature"] = req.temperature
+        if req.top_p is not None:
+            obj["top_p"] = req.top_p
+        if req.max_tokens or req.max_completion_tokens:
+            obj["max_tokens"] = req.max_tokens or req.max_completion_tokens
+        if req.reasoning_effort:
+            obj["reasoning_effort"] = req.reasoning_effort
+
+        normalize_tool_choice(obj)
+        normalize_roles(obj)
+        if meta and meta.get("efforts"):
+            normalize_reasoning_effort(obj, meta["efforts"])
+        if meta and meta.get("context"):
+            obj["max_input_tokens"] = meta["context"]
+            obj["context_window"] = meta["context"]
+        if getattr(cfg, "sanitize_blacklist_fingerprints", True):
+            sanitize_messages(obj["messages"])
+        if (glb and getattr(cfg, "official_prompt_global", True)) or (
+            not glb and getattr(cfg, "official_prompt_cn", False)
+        ):
+            apply_official_prompt(obj, OFFICIAL_CLI_PROMPT)
+        apply_prompt_guard(
+            obj,
+            truncate_enabled=bool(getattr(cfg, "prompt_guard_truncate_enabled", False)),
+            truncate_scope=str(getattr(cfg, "prompt_guard_truncate_scope", "all")),
+            truncate_patterns=list(getattr(cfg, "prompt_guard_truncate_patterns", [])),
+            prepend_enabled=bool(getattr(cfg, "prompt_guard_prepend_enabled", False)),
+            prepend_text=str(getattr(cfg, "prompt_guard_prepend_text", "")),
+        )
+
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        url = f"{self._chat_base(glb)}/v2/chat/completions"
+        headers = chat_headers(account, conversation_id=req.session_key or "")
+        return PreparedRequest(url=url, method="POST", headers=headers, body=body, model_id=bare_model)
+
+    def classify_error(
+        self,
+        *,
+        http_status: int,
+        body: bytes | str | dict[str, Any],
+        headers: dict[str, str] | None = None,  # noqa: ARG002
+        model_id: str | None = None,
+    ) -> UpstreamError:
+        raw_bytes = body if isinstance(body, bytes) else (
+            json.dumps(body, ensure_ascii=False).encode("utf-8") if isinstance(body, dict) else str(body).encode("utf-8")
+        )
+        text = raw_bytes.decode("utf-8", errors="replace")
+        low = text.lower()
+        code = 0
+        try:
+            parsed = json.loads(text)
+            code = _business_code(parsed)
+        except Exception:
+            pass
+
+        if code == 11115:
+            return UpstreamError(
+                UpstreamErrorKind.BAD_PARAMS,
+                text[:300],
+                http_status=http_status or 400,
+                upstream_code="11115",
+                model_id=model_id,
+                raw_passthrough=True,
+                raw_body=raw_bytes,
+            )
+        if code == FINGERPRINT_CODE or "请求不合法" in text:
+            return UpstreamError(
+                UpstreamErrorKind.FINGERPRINT,
+                f"Gateway fingerprint rejected (10085): {text[:200]}",
+                http_status=http_status or 403,
+                upstream_code="10085",
+                model_id=model_id,
+            )
+        if code == SESSION_DEAD_CODE or _SESSION_DEAD_FIELD_RE.search(text) or "Offline user session not found" in text:
+            return UpstreamError(
+                UpstreamErrorKind.SESSION_DEAD,
+                "Offline user session expired (12153); re-authorization required",
+                http_status=401,
+                upstream_code="12153",
+                model_id=model_id,
+                should_mark_reauth=True,
+            )
+        if http_status == 402 or code in _CN_QUOTA_CODES or any(m in low or m in text for m in _HARD_MARKERS):
+            return UpstreamError(
+                UpstreamErrorKind.HARD_CREDIT,
+                text[:300],
+                http_status=402 if http_status == 402 else 429,
+                upstream_code=str(code or http_status),
+                cooldown_until=_next_4am_epoch(),
+                model_id=model_id,
+            )
+        if code == 6004 or _MODEL_RATE_LIMIT_RE.search(text):
+            return UpstreamError(
+                UpstreamErrorKind.MODEL_RATE,
+                text[:300],
+                http_status=429,
+                upstream_code="6004",
+                cooldown_until=_parse_reset_epoch(text) or (time.time() + 1800),
+                model_id=model_id,
+            )
+        if http_status == 429 or (6000 <= code <= 6008 or code == 14003):
+            return UpstreamError(
+                UpstreamErrorKind.SOFT_RATE,
+                text[:300],
+                http_status=429,
+                upstream_code=str(code or 429),
+                model_id=model_id,
+            )
+        if http_status == 401 or (http_status == 403 and any(m in low or m in text for m in _AUTH_403_MARKERS)):
+            return UpstreamError(
+                UpstreamErrorKind.AUTH,
+                text[:300],
+                http_status=http_status,
+                upstream_code=str(http_status),
+                model_id=model_id,
+            )
+        if http_status == 404:
+            return UpstreamError(UpstreamErrorKind.NOT_FOUND, text[:300], http_status=404, model_id=model_id)
+        if http_status >= 500:
+            return UpstreamError(UpstreamErrorKind.SERVER, text[:300], http_status=http_status, model_id=model_id)
+        return UpstreamError(UpstreamErrorKind.CLIENT, text[:300], http_status=http_status or 400, model_id=model_id)
+
+    async def stream_chat(
+        self, account: AccountContext, prepared: PreparedRequest
+    ) -> AsyncIterator[StreamEvent]:
+        assert self.ctx is not None
+        cn = not is_global_account(account)
+        async with self.ctx.http_client.stream(
+            prepared.method, prepared.url, headers=prepared.headers, content=prepared.body
+        ) as resp:
+            ct = resp.headers.get("content-type", "").lower()
+            if resp.status_code != 200 or "application/json" in ct:
+                raw = await resp.aread()
+                if resp.status_code != 200:
+                    raise self.classify_error(http_status=resp.status_code, body=raw, model_id=prepared.model_id)
+                try:
+                    obj = json.loads(raw.decode("utf-8", errors="replace"))
+                    if isinstance(obj, dict) and (obj.get("error") or obj.get("code") not in (None, 0)):
+                        raise self.classify_error(http_status=200, body=raw, model_id=prepared.model_id)
+                except UpstreamError:
+                    raise
+                except Exception:
+                    pass
+
+            last_usage: UsageData | None = None
+            async for line in resp.aiter_lines():
+                trimmed = line.rstrip("\r\n")
+                if not trimmed.startswith("data:" if cn else "data: "):
+                    continue
+                raw_data = trimmed[5:].strip() if cn else trimmed[6:]
+                if raw_data == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(raw_data)
+                except ValueError:
+                    continue
+                if not isinstance(chunk, dict):
+                    continue
+                if _business_code(chunk) == SESSION_DEAD_CODE:
+                    raise self.classify_error(http_status=200, body=chunk, model_id=prepared.model_id)
+                u = chunk.get("usage")
+                if isinstance(u, dict):
+                    ptd = u.get("prompt_tokens_details") or {}
+                    last_usage = UsageData(
+                        prompt_tokens=int(u.get("prompt_tokens", 0) or 0),
+                        completion_tokens=int(u.get("completion_tokens", 0) or 0),
+                        total_tokens=int(u.get("total_tokens", 0) or 0),
+                        cached_tokens=int(ptd.get("cached_tokens") or u.get("cache_read_input_tokens") or 0),
+                        cache_creation_tokens=int(u.get("cache_creation_input_tokens") or 0),
+                        credits=float(u["credit"]) if u.get("credit") is not None else None,
+                    )
+                for ci in chunk.get("choices") or []:
+                    if not isinstance(ci, dict):
+                        continue
+                    d = ci.get("delta") or {}
+                    reasoning = d.get("reasoning_content") or (d.get("reasoning") if cn else None)
+                    yield StreamEvent(
+                        kind=StreamEventKind.DELTA,
+                        content=d.get("content"),
+                        reasoning_content=reasoning,
+                        tool_calls=d.get("tool_calls"),
+                        finish_reason=ci.get("finish_reason"),
+                        usage=last_usage,
+                    )
+            yield StreamEvent(kind=StreamEventKind.FINISH, finish_reason="stop", usage=last_usage)
+            yield StreamEvent(kind=StreamEventKind.DONE)
+
+    async def _billing_post(self, account: AccountContext, suffix: str, body: dict[str, Any]) -> Any:
+        assert self.ctx is not None
+        glb = is_global_account(account)
+        base = self._billing_base(glb)
+        headers = billing_headers(account)
+        candidates = (
+            [f"/billing/meter{suffix}", f"/v2/billing/meter{suffix}"]
+            if glb
+            else [f"/v2/billing/meter{suffix}"]
+        )
+        last_err: Exception | None = None
+        for i, path in enumerate(candidates):
+            resp = await self.ctx.http_client.post(base + path, headers=headers, json=body)
+            if resp.status_code == 404 and i + 1 < len(candidates):
+                continue
+            if resp.status_code >= 400:
+                last_err = self.classify_error(http_status=resp.status_code, body=resp.content)
+                raise last_err
+            env = resp.json()
+            if isinstance(env, dict) and env.get("code", 0) != 0:
+                raise self.classify_error(http_status=resp.status_code, body=env)
+            return env.get("data") if isinstance(env, dict) else env
+        if last_err:
+            raise last_err
+        return None
+
+    async def refresh_account(self, account: AccountContext, *, force: bool = False) -> RefreshOutcome:  # noqa: ARG002
+        assert self.ctx is not None
+        glb = is_global_account(account)
+        rt = str(account.secrets.get("refresh_token") or "")
+        if not rt:
+            return RefreshOutcome(updated=False, mark_reauth=True, error="Missing refresh_token")
+        url = f"{self._chat_base(glb)}/v2{AUTH_PREFIX}/auth/token/refresh"
+        resp = await self.ctx.http_client.post(url, headers=refresh_headers(account), json={})
+        if resp.status_code in (401, 403):
+            return RefreshOutcome(updated=False, mark_reauth=True, error=f"Refresh rejected HTTP {resp.status_code}")
+        if resp.status_code != 200:
+            return RefreshOutcome(updated=False, error=f"Refresh HTTP {resp.status_code}")
+        env = resp.json()
+        data = env.get("data") if isinstance(env.get("data"), dict) else {}
+        new_at = str(data.get("accessToken") or data.get("access_token") or "")
+        if not new_at:
+            return RefreshOutcome(updated=False, mark_reauth=True, error="Refresh returned no accessToken")
+        secrets = dict(account.secrets)
+        secrets["access_token"] = new_at
+        new_rt = str(data.get("refreshToken") or data.get("refresh_token") or "")
+        if new_rt:
+            secrets["refresh_token"] = new_rt
+        if data.get("expiresAt") or data.get("expiresIn"):
+            exp = int(data.get("expiresAt") or (time.time() + int(data.get("expiresIn", 3600))))
+            secrets["expires_at"] = exp // 1000 if exp > 10_000_000_000 else exp
+        return RefreshOutcome(updated=True, secrets=secrets)
+
+    def account_needs_refresh(self, account: AccountContext, skew_seconds: int) -> bool:
+        exp = int(account.secrets.get("expires_at") or 0)
+        if exp <= 0:
+            return False
+        exp_sec = exp // 1000 if exp > 10_000_000_000 else exp
+        return exp_sec - int(time.time()) <= skew_seconds
+
+    async def start_auth_flow(
+        self,
+        flow_id: str,
+        params: dict[str, Any],  # noqa: ARG002
+        *,
+        region: str = "cn",
+        target_account: AccountContext | None = None,
+    ) -> AuthFlowSession:
+        assert self.ctx is not None
+        glb = region == "global"
+        base = self._chat_base(glb)
+        url = f"{base}/v2{AUTH_PREFIX}/auth/state?platform=CLI"
+        resp = await self.ctx.http_client.post(url, headers=anonymous_headers(glb), json={})
+        if resp.status_code != 200:
+            raise ValueError(f"Failed to start login state: HTTP {resp.status_code}")
+        data = (resp.json() or {}).get("data") or {}
+        state = str(data.get("state") or "")
+        auth_url = str(data.get("authUrl") or "")
+        if not state or not auth_url:
+            raise ValueError("Upstream returned empty OAuth state or authUrl")
+        sid = str(uuid.uuid4())
+        self._login_sessions[sid] = {"state": state, "global": glb, "token_data": None}
+        now = time.time()
+        return AuthFlowSession(
+            session_id=sid,
+            plugin_id=self.manifest.id,
+            flow_id=flow_id,
+            region=region,
+            target_account_id=target_account.id if target_account else None,
+            status="pending",
+            auth_url=auth_url,
+            message="请在浏览器打开授权链接完成登录",
+            created_at=now,
+            expires_at=now + 900,
+        )
+
+    async def poll_auth_flow(self, session: AuthFlowSession) -> AuthFlowPollResult:
+        assert self.ctx is not None
+        st = self._login_sessions.get(session.session_id)
+        if not st:
+            return AuthFlowPollResult(status="expired", message="Login session expired")
+        glb = bool(st["global"])
+        base = self._chat_base(glb)
+
+        token_data = st.get("token_data")
+        if token_data is None:
+            resp = await self.ctx.http_client.get(
+                f"{base}/v2{AUTH_PREFIX}/auth/token",
+                params={"state": st["state"]},
+                headers=anonymous_headers(glb),
+            )
+            env = resp.json() if resp.status_code == 200 else {}
+            code = _business_code(env)
+            if code == LOGIN_TOKEN_PENDING_CODE:
+                return AuthFlowPollResult(status="pending", message="等待浏览器完成登录授权...")
+            if resp.status_code != 200 or code != 0:
+                return AuthFlowPollResult(status="error", message=f"Token poll failed: {code or resp.status_code}")
+            token_data = env.get("data") or {}
+            st["token_data"] = token_data
+
+        at = str(token_data.get("accessToken") or "")
+        acc_headers = {**anonymous_headers(glb), "Authorization": f"Bearer {at}"}
+        acc_headers.pop("X-No-Authorization", None)
+        acc_resp = await self.ctx.http_client.get(f"{base}/v2{AUTH_PREFIX}/account", headers=acc_headers)
+        acc_env = acc_resp.json() if acc_resp.status_code == 200 else {}
+        acode = _business_code(acc_env)
+        if acode == LOGIN_ACCOUNT_PENDING_CODE:
+            return AuthFlowPollResult(status="pending", message="授权已确认，等待账号资料同步...")
+        if acc_resp.status_code != 200 or acode != 0:
+            return AuthFlowPollResult(status="error", message=f"Account probe failed: {acode or acc_resp.status_code}")
+        acc_data = acc_env.get("data") or {}
+        uid = str(acc_data.get("uid") or "")
+        domain = str(acc_data.get("domain") or token_data.get("domain") or ("workbuddy.ai" if glb else "copilot.tencent.com"))
+        self._login_sessions.pop(session.session_id, None)
+        return AuthFlowPollResult(
+            status="completed",
+            message="WorkBuddy 授权成功",
+            reauth_account_id=session.target_account_id,
+            account_bundle=ImportedAccountBundle(
+                external_uid=uid,
+                region="global" if glb else "cn",
+                alias=str(acc_data.get("nickname") or uid[:8]),
+                kind="oauth",
+                secrets={
+                    "access_token": at,
+                    "refresh_token": str(token_data.get("refreshToken") or ""),
+                    "uid": uid,
+                    "enterprise_id": str(acc_data.get("enterpriseId") or ""),
+                    "domain": domain,
+                },
+            ),
+        )
+
+    async def cancel_auth_flow(self, session: AuthFlowSession) -> None:
+        self._login_sessions.pop(session.session_id, None)
+
+    async def import_account(self, format_id: str, payload: dict[str, Any]) -> list[ImportedAccountBundle]:  # noqa: ARG002
+        raw = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+        items = raw if isinstance(raw, list) else [raw]
+        bundles: list[ImportedAccountBundle] = []
+        for doc in items:
+            if not isinstance(doc, dict):
+                continue
+            acc = doc.get("account") if isinstance(doc.get("account"), dict) else doc
+            auth = doc.get("auth") if isinstance(doc.get("auth"), dict) else doc
+            domain = str(acc.get("domain") or auth.get("domain") or "")
+            glb = domain.endswith("workbuddy.ai")
+            uid = str(acc.get("uid") or "")
+            bundles.append(
+                ImportedAccountBundle(
+                    external_uid=uid or None,
+                    region="global" if glb else "cn",
+                    alias=str(acc.get("alias") or acc.get("nickname") or uid[:8]),
+                    kind="oauth",
+                    secrets={
+                        "access_token": str(auth.get("accessToken") or auth.get("access_token") or ""),
+                        "refresh_token": str(auth.get("refreshToken") or auth.get("refresh_token") or ""),
+                        "uid": uid,
+                        "enterprise_id": str(acc.get("enterpriseId") or acc.get("enterprise_id") or ""),
+                        "domain": domain,
+                        "expires_at": int(auth.get("expiresAt") or auth.get("expires_at") or 0),
+                    },
+                )
+            )
+        return bundles
+
+    async def export_account(self, account: AccountContext) -> ExportedCredentialFile:
+        doc = {
+            "account": {
+                "uid": account.external_uid or account.secrets.get("uid", ""),
+                "alias": account.alias,
+                "enterpriseId": account.secrets.get("enterprise_id", ""),
+                "domain": account.secrets.get("domain", ""),
+            },
+            "auth": {
+                "accessToken": account.secrets.get("access_token", ""),
+                "refreshToken": account.secrets.get("refresh_token", ""),
+                "expiresAt": account.secrets.get("expires_at", 0),
+            },
+        }
+        return ExportedCredentialFile(
+            filename=f"workbuddy-{account.external_uid or account.id[:8]}.json",
+            content=json.dumps(doc, ensure_ascii=False, indent=2).encode("utf-8"),
+        )
+
+    async def fetch_quota(self, account: AccountContext) -> QuotaSnapshot | None:
+        now = datetime.now()
+        body = {
+            "PageNumber": 1,
+            "PageSize": 100,
+            "ProductCode": "p_tcaca",
+            "Status": [0, 3],
+            "PackageEndTimeRangeBegin": now.strftime("%Y-%m-%d %H:%M:%S"),
+            "PackageEndTimeRangeEnd": (now + timedelta(days=365 * 101)).strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        data = await self._billing_post(account, "/get-user-resource", body)
+        resp_data = (data or {}).get("Response", {}).get("Data", {}) if isinstance(data, dict) else {}
+        accts = resp_data.get("Accounts") or []
+        total_rem = total_used = total_size = 0
+        buckets: list[QuotaBucket] = []
+        for idx, p in enumerate(accts):
+            rem, used, size = _package_remain_used(p)
+            total_rem += rem
+            total_used += used
+            total_size += size
+            buckets.append(
+                QuotaBucket(
+                    key=f"pkg_{idx}",
+                    label=str(p.get("PackageName") or f"资源包 #{idx + 1}"),
+                    total=float(size),
+                    used=float(used),
+                    remaining=float(rem),
+                    expires_at=str(p.get("CycleEndTime") or ""),
+                )
+            )
+        return QuotaSnapshot(
+            total_remaining=float(total_rem),
+            total_used=float(total_used),
+            hard_limit=float(total_size),
+            exceeded=total_rem <= 0 and total_size > 0,
+            buckets=buckets,
+        )
+
+    async def execute_action(
+        self,
+        action_id: str,
+        account: AccountContext | None,
+        params: dict[str, Any],  # noqa: ARG002
+    ) -> ActionResult:
+        if account is None or self.ctx is None:
+            return ActionResult(ok=False, message="Account required")
+        if action_id == "credits":
+            snap = await self.fetch_quota(account)
+            if snap is None:
+                return ActionResult(ok=False, message="查询积分失败")
+            if (snap.total_remaining or 0) > 0:
+                await self.ctx.set_account_credit_cooldown_clear(account.id)
+            return ActionResult(
+                ok=True,
+                message=f"剩余 {snap.total_remaining} 积分",
+                quota=snap,
+                state_patch={"credits_remaining": snap.total_remaining, "quota_buckets": [b.model_dump() for b in snap.buckets]},
+            )
+        if action_id == "checkin":
+            st = await self._billing_post(account, "/checkin-activity-status", {})
+            if isinstance(st, dict) and st.get("today_checked_in") in (True, 1):
+                return ActionResult(ok=True, status="already", message="今日已签到", state_patch={"last_checkin": "already", "last_checkin_at": datetime.now(timezone.utc).isoformat()})
+            await self._billing_post(account, "/daily-checkin", {})
+            return ActionResult(ok=True, message="每日签到成功", state_patch={"last_checkin": "success", "last_checkin_at": datetime.now(timezone.utc).isoformat()})
+        if action_id == "travel":
+            return await self._travel_once(account)
+        if action_id == "refresh":
+            out = await self.refresh_account(account, force=True)
+            if out.updated and out.secrets:
+                await self.ctx.save_account_secrets(account.id, out.secrets, increment_generation=True)
+                return ActionResult(ok=True, message="保活刷新成功")
+            return ActionResult(ok=False, message=out.error or "刷新失败")
+        return ActionResult(ok=False, message=f"Unknown action: {action_id}")
+
+    async def _travel_once(self, account: AccountContext) -> ActionResult:
+        assert self.ctx is not None
+        if is_global_account(account):
+            return ActionResult(ok=True, status="skip", message="国际版不支持猫猫旅行")
+        base = self._chat_base(False)
+        headers = billing_headers(account)
+        info_r = await self.ctx.http_client.get(f"{base}/activity/growth/buddy/info", headers=headers)
+        info_data = (info_r.json() or {}).get("data") if info_r.status_code == 200 else None
+        buddy = info_data.get("buddy") if isinstance(info_data, dict) else None
+        if not buddy or not isinstance(buddy, dict):
+            await self.ctx.http_client.post(f"{base}/activity/growth/buddy/agreement", headers=headers, json={"agree": True})
+            r = await self.ctx.http_client.post(f"{base}/activity/growth/buddy/first", headers=headers, json={})
+            if r.status_code == 200 and _business_code(r.json()) == 0:
+                return ActionResult(ok=True, message="领养猫猫成功 (+300 积分)", state_patch={"buddy_state": "adopted"})
+            return ActionResult(ok=False, message="领养条件暂未满足")
+
+        st_r = await self.ctx.http_client.get(f"{base}/activity/growth/buddy/travel/status", headers=headers)
+        st_data = (st_r.json() or {}).get("data") if st_r.status_code == 200 else {}
+        state = str((st_data or {}).get("state") or "")
+        if state == "idle" and not (st_data or {}).get("daily_limit_reached"):
+            await self.ctx.http_client.post(f"{base}/activity/growth/buddy/travel/depart", headers=headers, json={"location_id": 4})
+            return ActionResult(ok=True, message=f"已派出猫猫 {buddy.get('name', '')} 前往古镇客栈", state_patch={"buddy_name": buddy.get("name"), "buddy_state": "traveling"})
+        if state == "arrived":
+            rid = int((st_data or {}).get("record_id") or 0)
+            cr = await self.ctx.http_client.post(f"{base}/activity/growth/buddy/travel/claim", headers=headers, json={"record_id": rid})
+            reward = int(((cr.json() or {}).get("data") or {}).get("reward_credit") or 0) if cr.status_code == 200 else 0
+            return ActionResult(ok=True, message=f"已领取旅行奖励 +{reward} 积分", state_patch={"buddy_name": buddy.get("name"), "buddy_state": "idle"})
+        return ActionResult(ok=True, status="skip", message=f"猫猫当前状态: {state or 'unknown'}", state_patch={"buddy_name": buddy.get("name"), "buddy_state": state})
+
+    async def get_account_detail_sections(self, account: AccountContext) -> list[DetailSection]:
+        sections: list[DetailSection] = []
+        buckets = account.state.get("quota_buckets")
+        if isinstance(buckets, list) and buckets:
+            sections.append(DetailSection(id="credits", title="套餐资源包", kind="progress_bars", data=buckets))
+        kv = {
+            "区域": "Global (workbuddy.ai)" if is_global_account(account) else "CN (codebuddy.cn)",
+            "UID": account.external_uid or "-",
+            "最近签到": account.state.get("last_checkin") or "未签到",
+        }
+        if not is_global_account(account):
+            kv["猫猫伙伴"] = account.state.get("buddy_name") or "未领养"
+            kv["旅行状态"] = account.state.get("buddy_state") or "-"
+        sections.append(DetailSection(id="meta", title="WorkBuddy 账号属性", kind="kv_grid", data=kv))
+        return sections
+
+    def get_scheduled_jobs(self) -> list[ScheduledJobSpec]:
+        cfg = self.ctx.get_config() if self.ctx else WorkBuddyConfig()
+        return [
+            ScheduledJobSpec(
+                id="checkin",
+                label="WorkBuddy 双区每日签到",
+                trigger="cron",
+                cron=str(getattr(cfg, "checkin_cron", "0 9,21 * * *")),
+                timezone="Asia/Shanghai",
+                enabled=bool(getattr(cfg, "checkin_enabled_cn", True) or getattr(cfg, "checkin_enabled_global", True)),
+                handler_name="run_scheduled_job",
+            ),
+            ScheduledJobSpec(
+                id="keepalive",
+                label="WorkBuddy 每日保活刷新",
+                trigger="cron",
+                cron=str(getattr(cfg, "keepalive_cron", "0 22 * * *")),
+                timezone="Asia/Shanghai",
+                enabled=bool(getattr(cfg, "keepalive_enabled", True)),
+                handler_name="run_scheduled_job",
+            ),
+        ]
+
+    async def run_scheduled_job(self, job_id: str) -> dict[str, Any]:
+        if self.ctx is None:
+            return {"skipped": True}
+        cfg = self.ctx.get_config()
+        accounts = await self.ctx.get_accounts(enabled_only=True)
+        done = 0
+        for acc in accounts:
+            if acc.reauth_required:
+                continue
+            glb = is_global_account(acc)
+            if job_id == "checkin":
+                if (glb and not getattr(cfg, "checkin_enabled_global", True)) or (not glb and not getattr(cfg, "checkin_enabled_cn", True)):
+                    continue
+                res = await self.execute_action("checkin", acc, {})
+                if res.state_patch:
+                    await self.ctx.update_account_state(acc.id, res.state_patch)
+                if not glb and getattr(cfg, "auto_travel_after_checkin", True):
+                    tr = await self._travel_once(acc)
+                    if tr.state_patch:
+                        await self.ctx.update_account_state(acc.id, tr.state_patch)
+                done += 1
+            elif job_id == "keepalive":
+                res = await self.refresh_account(acc, force=True)
+                if res.updated and res.secrets:
+                    await self.ctx.save_account_secrets(acc.id, res.secrets, increment_generation=True)
+                elif res.mark_reauth:
+                    await self.ctx.mark_account_reauth(acc.id, "refresh_failed", res.error or "keepalive failed", expected_generation=acc.cred_generation)
+                done += 1
+        return {"processed": done}
