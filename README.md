@@ -4,6 +4,8 @@
 
 独立仓库：[KanadrouteProject/kanadroute-plugin-workbuddy](https://github.com/KanadrouteProject/kanadroute-plugin-workbuddy)
 
+本仓库同时作为 [Kanadroute 主仓库](https://github.com/KanadrouteProject/Kanadroute) 的 Git submodule，挂载路径为 `plugins/workbuddy`。
+
 ## 能力概览
 
 - 区域：`cn`（CodeBuddy）与 `global`（WorkBuddy）
@@ -24,7 +26,7 @@ uv run kanadroute plugin pack . -o dist/workbuddy-1.0.0.zip
 
 以 `Root` 登录控制台 →「插件中心」→「上传插件包 (.zip)」。热加载成功后，左侧 **插件工作区** 会显示本插件菜单，并默认使用 `icon.svg`。
 
-也可以把本仓库目录放到 Kanadroute 主仓库的 `plugins/workbuddy` 下，作为内置插件加载。
+主仓库已通过 Git submodule 挂载本仓库到 `plugins/workbuddy`。克隆主仓库后执行 `git submodule update --init --recursive`，即可作为内置插件加载。
 
 ## 使用说明
 
