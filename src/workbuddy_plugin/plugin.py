@@ -24,6 +24,7 @@ from kanadroute_sdk import (
     CanonicalChatRequest,
     ConcurrencyBucket,
     ConcurrencyPolicy,
+    CredentialImportFormat,
     DetailSection,
     ExportedCredentialFile,
     FieldHint,
@@ -45,6 +46,7 @@ from kanadroute_sdk import (
     UpstreamError,
     UpstreamErrorKind,
     UsageData,
+    extract_import_json_documents,
 )
 from pydantic import BaseModel
 
@@ -291,12 +293,18 @@ class WorkBuddyPlugin(ProviderPlugin):
                 )
             ],
             import_formats=[
-                AuthFlowSpec(
+                CredentialImportFormat(
                     id="workbuddy_json",
-                    label="导入 workbuddy-*.json",
-                    description="兼容嵌套与旧版扁平 JSON 凭证",
-                    kind="file_upload",
+                    label="导入 WorkBuddy 凭据 JSON",
+                    description="支持上传单个或多个导出的 workbuddy-*.json，或直接粘贴 JSON 内容。兼容嵌套与扁平格式，自动识别 CN / Global 区域，并支持单账号凭据替换重登。",
+                    input_mode="file_or_paste",
+                    content_format="json",
                     accept=".json",
+                    multiple=True,
+                    supports_reauth=True,
+                    regions=["cn", "global"],
+                    placeholder='{"account": {"uid": "...", "region": "cn"}, "auth": {"accessToken": "...", "refreshToken": "..."}}',
+                    example='{\n  "account": {\n    "uid": "uid-example",\n    "alias": "我的 WorkBuddy",\n    "region": "cn",\n    "domain": "copilot.tencent.com"\n  },\n  "auth": {\n    "accessToken": "your-access-token",\n    "refreshToken": "your-refresh-token",\n    "expiresAt": 0\n  }\n}',
                 )
             ],
             supports_export=True,
@@ -1071,31 +1079,69 @@ class WorkBuddyPlugin(ProviderPlugin):
     async def cancel_auth_flow(self, session: AuthFlowSession) -> None:
         self._login_sessions.pop(session.session_id, None)
 
-    async def import_account(self, format_id: str, payload: dict[str, Any]) -> list[ImportedAccountBundle]:  # noqa: ARG002
-        raw = payload.get("data") if isinstance(payload.get("data"), dict) else payload
-        items = raw if isinstance(raw, list) else [raw]
+    async def import_account(self, format_id: str, payload: dict[str, Any]) -> list[ImportedAccountBundle]:
+        if format_id != "workbuddy_json":
+            raise NotImplementedError(f"不支持的 WorkBuddy 导入格式：{format_id}")
+        raw_docs = extract_import_json_documents(payload)
+        items: list[dict[str, Any]] = []
+        for doc in raw_docs:
+            if isinstance(doc, list):
+                items.extend(x for x in doc if isinstance(x, dict))
+            elif isinstance(doc, dict) and isinstance(doc.get("accounts"), list):
+                items.extend(x for x in doc["accounts"] if isinstance(x, dict))
+            elif isinstance(doc, dict):
+                items.append(doc)
+        if not items:
+            raise ValueError("未在导入内容中找到有效的 WorkBuddy 账号对象")
+
+        default_region = str(payload.get("region") or "").strip().lower()
         bundles: list[ImportedAccountBundle] = []
         for doc in items:
-            if not isinstance(doc, dict):
-                continue
             acc = doc.get("account") if isinstance(doc.get("account"), dict) else doc
-            auth = doc.get("auth") if isinstance(doc.get("auth"), dict) else doc
-            domain = str(acc.get("domain") or auth.get("domain") or "")
-            glb = domain.endswith("workbuddy.ai")
-            uid = str(acc.get("uid") or "")
+            auth_raw = doc.get("auth") if isinstance(doc.get("auth"), dict) else None
+            sec_raw = doc.get("secrets") if isinstance(doc.get("secrets"), dict) else None
+            auth = auth_raw or sec_raw or doc
+
+            at = str(auth.get("accessToken") or auth.get("access_token") or doc.get("access_token") or "").strip()
+            rt = str(auth.get("refreshToken") or auth.get("refresh_token") or doc.get("refresh_token") or "").strip()
+            if not (at or rt):
+                raise ValueError("WorkBuddy 凭据缺少 access_token 或 refresh_token")
+
+            domain = str(acc.get("domain") or auth.get("domain") or doc.get("domain") or "").strip()
+            domain_low = domain.lower()
+            explicit_region = str(doc.get("region") or acc.get("region") or "").strip().lower()
+            if domain_low.endswith("workbuddy.ai"):
+                region = "global"
+            elif "tencent.com" in domain_low or "codebuddy" in domain_low:
+                region = "cn"
+            elif explicit_region in ("cn", "global"):
+                region = explicit_region
+            elif default_region in ("cn", "global"):
+                region = default_region
+            else:
+                region = "cn"
+            if not domain:
+                domain = "workbuddy.ai" if region == "global" else "copilot.tencent.com"
+
+            uid = str(acc.get("uid") or auth.get("uid") or doc.get("uid") or "").strip()
+            raw_exp = auth.get("expiresAt") if auth.get("expiresAt") is not None else auth.get("expires_at")
+            try:
+                expires_at = int(raw_exp or 0)
+            except (TypeError, ValueError):
+                expires_at = 0
             bundles.append(
                 ImportedAccountBundle(
                     external_uid=uid or None,
-                    region="global" if glb else "cn",
-                    alias=str(acc.get("alias") or acc.get("nickname") or uid[:8]),
+                    region=region,
+                    alias=str(acc.get("alias") or acc.get("nickname") or uid[:8] or "WorkBuddy"),
                     kind="oauth",
                     secrets={
-                        "access_token": str(auth.get("accessToken") or auth.get("access_token") or ""),
-                        "refresh_token": str(auth.get("refreshToken") or auth.get("refresh_token") or ""),
+                        "access_token": at,
+                        "refresh_token": rt,
                         "uid": uid,
-                        "enterprise_id": str(acc.get("enterpriseId") or acc.get("enterprise_id") or ""),
+                        "enterprise_id": str(acc.get("enterpriseId") or acc.get("enterprise_id") or auth.get("enterprise_id") or ""),
                         "domain": domain,
-                        "expires_at": int(auth.get("expiresAt") or auth.get("expires_at") or 0),
+                        "expires_at": expires_at,
                     },
                 )
             )
@@ -1106,6 +1152,7 @@ class WorkBuddyPlugin(ProviderPlugin):
             "account": {
                 "uid": account.external_uid or account.secrets.get("uid", ""),
                 "alias": account.alias,
+                "region": account.region,
                 "enterpriseId": account.secrets.get("enterprise_id", ""),
                 "domain": account.secrets.get("domain", ""),
             },
