@@ -37,3 +37,7 @@ uv run kanadroute plugin pack . -o dist/workbuddy-1.0.0.zip
 5. 在插件配置的「提示词防护与阻断词」中可开关官方提示词、改写正文，并维护阻断句段列表。默认策略与 WorkBuddy2oapi 现网配置一致：国内/国际均注入官方提示词，阻断词删除开启，范围为 `all`。
 
 主项目与开发文档见 [KanadrouteProject/Kanadroute](https://github.com/KanadrouteProject/Kanadroute)。
+
+## 开源协议
+
+本插件采用 **MIT License** 开源，详见 [LICENSE](LICENSE)。
