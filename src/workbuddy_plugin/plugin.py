@@ -22,6 +22,8 @@ from kanadroute_sdk import (
     BuiltinPageSpec,
     BuiltinStatSpec,
     CanonicalChatRequest,
+    ConcurrencyBucket,
+    ConcurrencyPolicy,
     DetailSection,
     ExportedCredentialFile,
     FieldHint,
@@ -185,6 +187,37 @@ class WorkBuddyPlugin(ProviderPlugin):
 
     def reject_on_account_concurrency_limit(self) -> bool:
         return True
+
+    def get_concurrency_policy(
+        self,
+        account: AccountContext,
+        req: CanonicalChatRequest | None = None,  # noqa: ARG002
+    ) -> ConcurrencyPolicy:
+        glb = is_global_account(account)
+        scope_key, total_limit = self.get_concurrency_scope(account)
+        acc_limit = self.get_account_concurrency_limit(account)
+        buckets: list[ConcurrencyBucket] = []
+        if scope_key:
+            buckets.append(
+                ConcurrencyBucket(
+                    key=scope_key,
+                    limit=total_limit,
+                    label="国际版 (Global) 总并发数" if glb else "国内版 (CN) 总并发数",
+                )
+            )
+        buckets.append(
+            ConcurrencyBucket(
+                key=f"account:{account.id}",
+                limit=acc_limit,
+                label="单账号并发数",
+            )
+        )
+        return ConcurrencyPolicy(
+            buckets=buckets,
+            on_saturated="fail_fast",
+            reject_status=429,
+            reject_message="并发数超限",
+        )
 
     def get_free_model_patterns(self) -> list[str]:
         cfg = self.ctx.get_config() if self.ctx else WorkBuddyConfig()
