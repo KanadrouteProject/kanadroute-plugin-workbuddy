@@ -158,6 +158,34 @@ class WorkBuddyPlugin(ProviderPlugin):
     def get_refresh_policy(self) -> RefreshPolicy:
         return RefreshPolicy(single_attempt=False, skew_seconds=300, auto_keepalive=True, keepalive_interval_seconds=3600)
 
+    def get_account_concurrency_default(self) -> int:
+        cfg = self.ctx.get_config() if self.ctx else WorkBuddyConfig()
+        if hasattr(cfg, "account_concurrency_for"):
+            return cfg.account_concurrency_for(global_region=False)
+        return int(getattr(cfg, "account_concurrency_cn", 3))
+
+    def get_account_concurrency_limit(self, account: AccountContext) -> int:
+        if account.concurrency_limit > 0:
+            return account.concurrency_limit
+        cfg = self.ctx.get_config() if self.ctx else WorkBuddyConfig()
+        glb = is_global_account(account)
+        if hasattr(cfg, "account_concurrency_for"):
+            return cfg.account_concurrency_for(global_region=glb)
+        return int(getattr(cfg, "account_concurrency_global" if glb else "account_concurrency_cn", 3))
+
+    def get_concurrency_scope(self, account: AccountContext) -> tuple[str | None, int]:
+        cfg = self.ctx.get_config() if self.ctx else WorkBuddyConfig()
+        glb = is_global_account(account)
+        scope_key = f"{self.manifest.id}:{'global' if glb else 'cn'}"
+        if hasattr(cfg, "total_concurrency_for"):
+            total_limit = cfg.total_concurrency_for(global_region=glb)
+        else:
+            total_limit = int(getattr(cfg, "total_concurrency_global" if glb else "total_concurrency_cn", 0))
+        return (scope_key, total_limit)
+
+    def reject_on_account_concurrency_limit(self) -> bool:
+        return True
+
     def get_free_model_patterns(self) -> list[str]:
         cfg = self.ctx.get_config() if self.ctx else WorkBuddyConfig()
         return list(getattr(cfg, "free_models", []))
@@ -239,6 +267,41 @@ class WorkBuddyPlugin(ProviderPlugin):
                     ],
                 ),
                 SettingsSectionSpec(
+                    id="concurrency",
+                    title="并发控制",
+                    description="分别配置国内版 (CN) 与国际版 (Global) 的单账号并发上限与区域总并发上限；超限时网关内部直接返回 HTTP 429（并发数超限）。",
+                    fields=[
+                        FieldHint(
+                            name="account_concurrency_cn",
+                            label="国内版 (CN) 单账号并发上限 (0=不限)",
+                            description="默认 3；超过上限时内部直接返回并发数超限 (HTTP 429)。",
+                            input_type="number",
+                            min_value=0,
+                        ),
+                        FieldHint(
+                            name="total_concurrency_cn",
+                            label="国内版 (CN) 总并发上限 (0=不限)",
+                            description="默认 0（不限）；超过上限时内部直接返回并发数超限 (HTTP 429)。",
+                            input_type="number",
+                            min_value=0,
+                        ),
+                        FieldHint(
+                            name="account_concurrency_global",
+                            label="国际版 (Global) 单账号并发上限 (0=不限)",
+                            description="默认 3；超过上限时内部直接返回并发数超限 (HTTP 429)。",
+                            input_type="number",
+                            min_value=0,
+                        ),
+                        FieldHint(
+                            name="total_concurrency_global",
+                            label="国际版 (Global) 总并发上限 (0=不限)",
+                            description="默认 0（不限）；超过上限时内部直接返回并发数超限 (HTTP 429)。",
+                            input_type="number",
+                            min_value=0,
+                        ),
+                    ],
+                ),
+                SettingsSectionSpec(
                     id="schedule",
                     title="调度与免费白名单",
                     fields=[
@@ -271,7 +334,7 @@ class WorkBuddyPlugin(ProviderPlugin):
                         BuiltinColumnSpec(key="credits_remaining", label="剩余积分", format="number", align="right"),
                         BuiltinColumnSpec(key="last_checkin", label="每日签到", format="badge"),
                         BuiltinColumnSpec(key="extras.travel_summary", label="猫猫旅行 (CN)", format="badge"),
-                        BuiltinColumnSpec(key="extras.region_policy", label="区域策略", format="text"),
+                        BuiltinColumnSpec(key="extras.concurrency_text", label="并发上限", format="mono", align="right"),
                     ],
                     inline_actions=["checkin", "travel", "credits", "refresh"],
                     toolbar_actions=["checkin", "travel", "credits", "refresh"],
@@ -285,6 +348,11 @@ class WorkBuddyPlugin(ProviderPlugin):
         page_id: str,  # noqa: ARG002
         accounts: list[AccountContext],
     ) -> BuiltinPagePayload:
+        cfg = self.ctx.get_config() if self.ctx else WorkBuddyConfig()
+        cn_acc = cfg.account_concurrency_for(global_region=False) if hasattr(cfg, "account_concurrency_for") else int(getattr(cfg, "account_concurrency_cn", 3))
+        cn_tot = cfg.total_concurrency_for(global_region=False) if hasattr(cfg, "total_concurrency_for") else int(getattr(cfg, "total_concurrency_cn", 0))
+        glb_acc = cfg.account_concurrency_for(global_region=True) if hasattr(cfg, "account_concurrency_for") else int(getattr(cfg, "account_concurrency_global", 3))
+        glb_tot = cfg.total_concurrency_for(global_region=True) if hasattr(cfg, "total_concurrency_for") else int(getattr(cfg, "total_concurrency_global", 0))
         cn_count = sum(1 for a in accounts if not is_global_account(a))
         glb_count = len(accounts) - cn_count
         total_credits = sum(float(a.state.get("credits_remaining") or 0) for a in accounts)
@@ -293,9 +361,17 @@ class WorkBuddyPlugin(ProviderPlugin):
         for a in accounts:
             glb = is_global_account(a)
             travel_state = a.state.get("last_travel") or a.state.get("travel_status")
+            region_def = glb_acc if glb else cn_acc
+            if a.concurrency_limit > 0:
+                conc_text = str(a.concurrency_limit)
+            elif region_def == 0:
+                conc_text = "不限"
+            else:
+                conc_text = f"默认({region_def})"
             row_extras[a.id] = {
                 "travel_summary": "仅 CN 支持" if glb else (str(travel_state) if travel_state else "待巡检"),
                 "region_policy": "国际版 · WorkBuddy AI" if glb else "国内版 · CodeBuddy",
+                "concurrency_text": conc_text,
             }
         sections: list[DetailSection] = []
         if free_list:
@@ -307,10 +383,24 @@ class WorkBuddyPlugin(ProviderPlugin):
                     data=free_list,
                 )
             )
+        cn_acc_txt = "不限" if cn_acc == 0 else str(cn_acc)
+        cn_tot_txt = "不限" if cn_tot == 0 else str(cn_tot)
+        glb_acc_txt = "不限" if glb_acc == 0 else str(glb_acc)
+        glb_tot_txt = "不限" if glb_tot == 0 else str(glb_tot)
         return BuiltinPagePayload(
             stats=[
-                BuiltinStatSpec(id="cn", label="国内版 (CN) 账号", value=str(cn_count), description="支持每日签到与猫猫旅行"),
-                BuiltinStatSpec(id="global", label="国际版 (Global) 账号", value=str(glb_count), description="独立 WorkBuddy AI 区域调度"),
+                BuiltinStatSpec(
+                    id="cn",
+                    label="国内版 (CN) 账号",
+                    value=str(cn_count),
+                    description=f"单号并发 {cn_acc_txt} · 总并发 {cn_tot_txt}",
+                ),
+                BuiltinStatSpec(
+                    id="global",
+                    label="国际版 (Global) 账号",
+                    value=str(glb_count),
+                    description=f"单号并发 {glb_acc_txt} · 总并发 {glb_tot_txt}",
+                ),
                 BuiltinStatSpec(id="credits", label="累计剩余积分", value=f"{total_credits:,.0f}", description="来自最近一次积分探测"),
                 BuiltinStatSpec(id="free", label="免费模型白名单", value=str(len(free_list)), description="额度耗尽仍可服务白名单模型"),
             ],
@@ -1017,12 +1107,18 @@ class WorkBuddyPlugin(ProviderPlugin):
         buckets = account.state.get("quota_buckets")
         if isinstance(buckets, list) and buckets:
             sections.append(DetailSection(id="credits", title="套餐资源包", kind="progress_bars", data=buckets))
+        glb = is_global_account(account)
+        eff_limit = self.get_account_concurrency_limit(account)
+        _, total_limit = self.get_concurrency_scope(account)
+        limit_src = "单号覆盖" if account.concurrency_limit > 0 else "区域默认"
         kv = {
-            "区域": "Global (workbuddy.ai)" if is_global_account(account) else "CN (codebuddy.cn)",
+            "区域": "Global (workbuddy.ai)" if glb else "CN (codebuddy.cn)",
             "UID": account.external_uid or "-",
             "最近签到": account.state.get("last_checkin") or "未签到",
+            "并发上限": f"{'不限' if eff_limit == 0 else eff_limit} ({limit_src})",
+            "区域总并发上限": "不限" if total_limit == 0 else str(total_limit),
         }
-        if not is_global_account(account):
+        if not glb:
             kv["猫猫伙伴"] = account.state.get("buddy_name") or "未领养"
             kv["旅行状态"] = account.state.get("buddy_state") or "-"
         sections.append(DetailSection(id="meta", title="WorkBuddy 账号属性", kind="kv_grid", data=kv))

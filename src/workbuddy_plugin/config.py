@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field, field_validator
+from typing import Any
+
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 # 对齐 WorkBuddy2oapi 现网 config.json 的提示词 / 阻断词策略。
 DEFAULT_OFFICIAL_PROMPT_TEXT = "You are CodeBuddy Code.\n"
@@ -37,7 +39,22 @@ class WorkBuddyConfig(BaseModel):
     keepalive_enabled: bool = True
     keepalive_cron: str = "0 22 * * *"
     auto_travel_after_checkin: bool = True
-    max_in_flight: int = 3
+    account_concurrency_cn: int = Field(default=3, ge=0)
+    account_concurrency_global: int = Field(default=3, ge=0)
+    total_concurrency_cn: int = Field(default=0, ge=0)
+    total_concurrency_global: int = Field(default=0, ge=0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_concurrency(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "max_in_flight" in data:
+            copied = dict(data)
+            legacy = copied.pop("max_in_flight")
+            if legacy is not None:
+                copied.setdefault("account_concurrency_cn", legacy)
+                copied.setdefault("account_concurrency_global", legacy)
+            return copied
+        return data
 
     @field_validator("prompt_guard_truncate_scope")
     @classmethod
@@ -70,3 +87,9 @@ class WorkBuddyConfig(BaseModel):
         if not self.official_prompt_cn:
             return ""
         return (self.official_prompt_cn_text or "").strip() or DEFAULT_OFFICIAL_PROMPT_TEXT
+
+    def account_concurrency_for(self, *, global_region: bool) -> int:
+        return int(self.account_concurrency_global if global_region else self.account_concurrency_cn)
+
+    def total_concurrency_for(self, *, global_region: bool) -> int:
+        return int(self.total_concurrency_global if global_region else self.total_concurrency_cn)
