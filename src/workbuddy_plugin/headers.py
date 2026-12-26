@@ -6,7 +6,7 @@ import uuid
 
 from kanadroute_sdk import AccountContext
 
-CLI_VERSION = "2.191.6"
+CLI_VERSION = "2.192.0"
 CLI_PRODUCT = "CodeBuddy"
 CLIENT_UA = f"CLI/{CLI_VERSION} {CLI_PRODUCT}/{CLI_VERSION}"
 GLOBAL_CLIENT_UA = f"{CLI_PRODUCT}/{CLI_VERSION}"
@@ -94,11 +94,11 @@ def chat_headers(account: AccountContext, *, conversation_id: str = "") -> dict[
     return h
 
 
-def cn_model_headers(account: AccountContext) -> dict[str, str]:
+def cn_model_headers(account: AccountContext, *, enterprise_id: str = "") -> dict[str, str]:
     """Authenticated headers for CN dynamic model catalog requests (never includes X-Refresh-Token)."""
     at = str(account.secrets.get("access_token") or "")
     uid = account.external_uid or str(account.secrets.get("uid") or "")
-    eid = str(account.secrets.get("enterprise_id") or "")
+    eid = enterprise_id.strip() or str(account.secrets.get("enterprise_id") or "").strip()
     domain = str(account.secrets.get("domain") or "")
     h = {
         "Content-Type": "application/json",
@@ -118,6 +118,30 @@ def cn_model_headers(account: AccountContext) -> dict[str, str]:
     if eid:
         h["X-Enterprise-Id"] = eid
         h["X-Tenant-Id"] = eid
+    return h
+
+
+def global_model_headers(account: AccountContext) -> dict[str, str]:
+    """Authenticated headers for Global dynamic model catalog requests (never includes X-Refresh-Token)."""
+    at = str(account.secrets.get("access_token") or "")
+    uid = account.external_uid or str(account.secrets.get("uid") or "")
+    eid = str(account.secrets.get("enterprise_id") or "").strip()
+    domain = str(account.secrets.get("domain") or "").strip()
+    h = {
+        "Accept": "application/json, text/plain, */*",
+        "Origin": ORIGIN_GLOBAL,
+        "Referer": ORIGIN_GLOBAL + "/",
+        "User-Agent": GLOBAL_CLIENT_UA,
+        "X-Product": "SaaS",
+    }
+    if at:
+        h["Authorization"] = f"Bearer {at}"
+    if uid:
+        h["X-User-Id"] = uid
+    if eid:
+        h["X-Enterprise-Id"] = eid
+    if domain:
+        h["X-Domain"] = domain
     return h
 
 

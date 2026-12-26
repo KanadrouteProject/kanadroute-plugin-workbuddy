@@ -51,11 +51,11 @@ from pydantic import BaseModel
 from .catalog import split_region_prefix
 from .config import WorkBuddyConfig
 from .headers import (
-    GLOBAL_CLIENT_UA,
     anonymous_headers,
     billing_headers,
     chat_headers,
     cn_model_headers,
+    global_model_headers,
     is_global_account,
     refresh_headers,
 )
@@ -74,6 +74,8 @@ LOGIN_ACCOUNT_PENDING_CODE = 12151
 SESSION_DEAD_CODE = 12153
 FINGERPRINT_CODE = 10085
 _CN_QUOTA_CODES = frozenset({14001, 14012, 14013, 14014, 14018, 14019, 14022, 14023, 14024})
+_MEDIA_ONLY_TAGS = frozenset({"text-to-image", "image-to-image", "text-to-video", "image-to-video"})
+_CREDIT_NUM_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)")
 _SESSION_DEAD_FIELD_RE = re.compile(r'"code"\s*:\s*"?12153"?(?![0-9])')
 _MODEL_RATE_LIMIT_RE = re.compile(r'"code"\s*:\s*"?6004"?')
 _SOFT_RATE_RESET_RE = re.compile(r"将在 (.+?) 重置")
@@ -141,6 +143,54 @@ def _package_remain_used(p: dict[str, Any]) -> tuple[int, int, int]:
     if used == 0 and size > rem:
         used = size - rem
     return rem, used, size
+
+
+def _positive_int(raw: Any) -> int | None:
+    if isinstance(raw, bool):
+        return None
+    try:
+        val = int(raw or 0)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return val if val > 0 else None
+
+
+def _max_context_from_model(m: dict[str, Any]) -> int | None:
+    candidates: list[int] = []
+    ctx_obj = m.get("contextWindow")
+    if isinstance(ctx_obj, dict):
+        supported = ctx_obj.get("supportedLengths")
+        if isinstance(supported, list):
+            for item in supported:
+                val = _positive_int(item)
+                if val is not None:
+                    candidates.append(val)
+    max_in = _positive_int(m.get("maxInputTokens"))
+    if max_in is not None:
+        candidates.append(max_in)
+    return max(candidates) if candidates else None
+
+
+def _parse_credit_multiplier(raw: Any) -> float | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    if isinstance(raw, str):
+        match = _CREDIT_NUM_RE.search(raw)
+        if match:
+            try:
+                return float(match.group(1))
+            except ValueError:
+                return None
+    return None
+
+
+def _is_media_only_model(m: dict[str, Any]) -> bool:
+    tags = m.get("tags")
+    if not isinstance(tags, list) or not tags:
+        return False
+    return all(isinstance(t, str) and t in _MEDIA_ONLY_TAGS for t in tags)
 
 
 class WorkBuddyPlugin(ProviderPlugin):
@@ -455,6 +505,126 @@ class WorkBuddyPlugin(ProviderPlugin):
             return f"{reg}:{bare}", reg
         return None
 
+    def _unwrap_envelope(self, resp: Any) -> Any:
+        if resp.status_code >= 400:
+            raise self.classify_error(http_status=resp.status_code, body=resp.content)
+        try:
+            parsed = resp.json()
+        except ValueError as exc:
+            raise UpstreamError(
+                UpstreamErrorKind.CLIENT,
+                f"Invalid JSON response (HTTP {resp.status_code})",
+                http_status=resp.status_code,
+            ) from exc
+        if isinstance(parsed, dict) and "code" in parsed:
+            code = parsed.get("code")
+            if code not in (None, 0, "0"):
+                raise self.classify_error(http_status=resp.status_code, body=parsed)
+            return parsed.get("data")
+        return parsed
+
+    def _build_model_descriptors(
+        self,
+        region: str,
+        product: dict[str, Any],
+        enterprise: list[Any] | None = None,
+    ) -> list[ModelDescriptor]:
+        clean_product = {k: v for k, v in product.items() if k != "policyEnvelope"}
+        selected: list[str] = []
+        agents = clean_product.get("agents")
+        if isinstance(agents, list):
+            for ag in agents:
+                if isinstance(ag, dict) and ag.get("name") == "cli" and isinstance(ag.get("models"), list):
+                    selected = [str(x) for x in ag["models"] if isinstance(x, str) and x]
+                    break
+
+        by_id: dict[str, dict[str, Any]] = {}
+        by_name: dict[str, str] = {}
+        for rows, is_enterprise in ((clean_product.get("models"), False), (enterprise or [], True)):
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                mid = str(row.get("id") or "").strip()
+                if not mid:
+                    continue
+                merged = {**by_id.get(mid, {}), **row}
+                by_id[mid] = merged
+                raw_name = merged.get("name")
+                if isinstance(raw_name, str):
+                    clean_name = raw_name.strip()
+                    if clean_name and clean_name not in by_name:
+                        by_name[clean_name] = mid
+                if is_enterprise:
+                    tags = row.get("tags")
+                    if isinstance(tags, list) and "chat" in tags and mid not in selected:
+                        selected.insert(0, mid)
+
+        if selected:
+            feat_cfg = clean_product.get("productFeaturesConfig")
+            rate_cap = feat_cfg.get("ModelRateLimitCap") if isinstance(feat_cfg, dict) else None
+            lines = rate_cap.get("lines") if isinstance(rate_cap, dict) else None
+            if isinstance(lines, list):
+                for line in lines:
+                    if not isinstance(line, dict):
+                        continue
+                    free_id = str(line.get("freeId") or "").strip()
+                    paid_id = str(line.get("paidId") or "").strip()
+                    if not free_id or not paid_id:
+                        continue
+                    if free_id in selected and paid_id in by_id and paid_id not in selected:
+                        selected.append(paid_id)
+                    elif paid_id in selected and free_id in by_id and free_id not in selected:
+                        selected.append(free_id)
+        else:
+            selected = [mid for mid, m in by_id.items() if not _is_media_only_model(m)]
+
+        out: list[ModelDescriptor] = []
+        seen_resolved: set[str] = set()
+        for entry in dict.fromkeys(selected):
+            mid = entry if entry in by_id else by_name.get(entry, "")
+            if not mid or mid in seen_resolved:
+                continue
+            m = by_id.get(mid)
+            if not m or m.get("disabled"):
+                continue
+            seen_resolved.add(mid)
+            r_obj = m.get("reasoning") if isinstance(m.get("reasoning"), dict) else {}
+            effs = [str(v) for v in (r_obj.get("supportedEfforts") or []) if isinstance(v, str) and v]
+            default_eff = str(r_obj.get("defaultEffort") or r_obj.get("effort") or "").strip() or None
+            supports_reasoning = bool(effs or default_eff)
+            supports_vision = bool(m.get("supportsImages") or m.get("vision") or m.get("supportsVision"))
+            supports_tools = bool(m.get("supportsTools", True))
+            ctx_win = _max_context_from_model(m)
+            max_out = _positive_int(m.get("maxOutputTokens"))
+            credit_mul = _parse_credit_multiplier(m.get("credits"))
+            is_free = self.is_free_model(mid) or (credit_mul is not None and credit_mul == 0.0)
+            self._dynamic_meta[(region, mid)] = {
+                "efforts": effs,
+                "context": ctx_win,
+                "is_free": is_free,
+            }
+            out.append(
+                ModelDescriptor(
+                    id=f"{region}:{mid}",
+                    display_name=str(m.get("name") or mid),
+                    region=region,
+                    context_window=ctx_win,
+                    max_output_tokens=max_out,
+                    supports_tools=supports_tools,
+                    supports_reasoning=supports_reasoning,
+                    supports_vision=supports_vision,
+                    reasoning_efforts=effs,
+                    default_reasoning_effort=default_eff,
+                    is_free_model=is_free,
+                    credit_multiplier=credit_mul,
+                    description=str(m.get("descriptionZh") or m.get("descriptionEn") or m.get("description") or ""),
+                    aliases=[mid],
+                )
+            )
+        return out
+
     async def fetch_models(
         self,
         account: AccountContext | None,
@@ -464,157 +634,75 @@ class WorkBuddyPlugin(ProviderPlugin):
     ) -> list[ModelDescriptor]:
         if account is None or self.ctx is None:
             return []
-        glb = region == "global"
+        glb = is_global_account(account, region)
         if glb:
-            url = f"{self._chat_base(True)}/console/enterprises/personal/models"
-            try:
-                resp = await self.ctx.http_client.get(
-                    url,
-                    headers={
-                        "Authorization": f"Bearer {account.secrets.get('access_token', '')}",
-                        "Accept": "application/json",
-                        "Origin": "https://www.workbuddy.ai",
-                        "Referer": "https://www.workbuddy.ai/",
-                        "User-Agent": GLOBAL_CLIENT_UA,
-                    },
+            headers = global_model_headers(account)
+            base = self._chat_base(True)
+            resp = await self.ctx.http_client.get(
+                f"{base}/console/enterprises/personal/models",
+                headers=headers,
+            )
+            if resp.status_code == 404:
+                resp = await self.ctx.http_client.get(f"{base}/v3/config", headers=headers)
+            data = self._unwrap_envelope(resp)
+            if not isinstance(data, dict):
+                raise UpstreamError(
+                    UpstreamErrorKind.CLIENT,
+                    "WorkBuddy global models payload invalid",
+                    http_status=resp.status_code,
                 )
-                if resp.status_code != 200:
-                    return []
-                env = resp.json()
-                if not isinstance(env, dict) or env.get("code") != 0:
-                    return []
-                data = env.get("data") or {}
-                models_raw = data.get("models") or []
-                agents_raw = data.get("agents") or []
-                cli_ids: list[str] = []
-                for ag in agents_raw:
-                    if isinstance(ag, dict) and ag.get("name") == "cli" and isinstance(ag.get("models"), list):
-                        cli_ids = [str(x) for x in ag["models"] if isinstance(x, str) and x]
-                        break
-                by_id: dict[str, dict[str, Any]] = {}
-                ordered: list[str] = []
-                for m in models_raw:
-                    if not isinstance(m, dict):
-                        continue
-                    mid = str(m.get("id") or "").strip()
-                    if not mid:
-                        continue
-                    by_id[mid] = m
-                    ordered.append(mid)
-                selected = cli_ids or ordered
-                out: list[ModelDescriptor] = []
-                for mid in dict.fromkeys(selected):
-                    m = by_id.get(mid)
-                    if not m or m.get("disabled"):
-                        continue
-                    effs = [
-                        str(e)
-                        for e in ((m.get("reasoning") or {}).get("supportedEfforts") or [])
-                        if isinstance(e, str)
-                    ]
-                    ctx_win = int(m.get("maxInputTokens") or 0) or None
-                    max_out = int(m.get("maxOutputTokens") or 0) or None
-                    self._dynamic_meta[("global", mid)] = {"efforts": effs, "context": ctx_win}
-                    out.append(
-                        ModelDescriptor(
-                            id=f"global:{mid}",
-                            display_name=str(m.get("name") or mid),
-                            region="global",
-                            context_window=ctx_win,
-                            max_output_tokens=max_out,
-                            supports_tools=True,
-                            supports_reasoning=bool(effs),
-                            reasoning_efforts=effs,
-                            is_free_model=self.is_free_model(mid),
-                            description=str(m.get("descriptionZh") or m.get("descriptionEn") or m.get("description") or ""),
-                            aliases=[mid],
-                        )
-                    )
-                return out
-            except Exception:
-                return []
+            out = self._build_model_descriptors("global", data)
+            if not out:
+                raise UpstreamError(
+                    UpstreamErrorKind.CLIENT,
+                    "WorkBuddy global models catalog is empty",
+                    http_status=resp.status_code,
+                )
+            return out
 
         # CN region: dynamically fetch product config and optional enterprise model catalog (zero hardcoded defaults)
         base = self._chat_base(False)
         headers = cn_model_headers(account)
         product: dict[str, Any] = {}
+        product_error: Exception | None = None
         try:
             resp = await self.ctx.http_client.get(f"{base}/v3/config", headers=headers)
-            if resp.status_code == 200:
-                parsed = resp.json()
-                if isinstance(parsed, dict):
-                    product = parsed
-        except Exception:
-            pass
+            data = self._unwrap_envelope(resp)
+            if isinstance(data, dict) and data:
+                product = data
+            else:
+                product_error = UpstreamError(
+                    UpstreamErrorKind.CLIENT,
+                    "WorkBuddy CN /v3/config returned empty payload",
+                    http_status=resp.status_code,
+                )
+        except UpstreamError as err:
+            if err.kind in (UpstreamErrorKind.AUTH, UpstreamErrorKind.SESSION_DEAD):
+                raise
+            product_error = err
+        except Exception as err:
+            product_error = err
 
         enterprise: list[Any] = []
-        eid = str(account.secrets.get("enterprise_id") or "")
+        eid = str(account.secrets.get("enterprise_id") or product.get("enterpriseId") or "").strip()
         if re.fullmatch(r"[A-Za-z0-9_-]+", eid):
             try:
                 resp = await self.ctx.http_client.get(
                     f"{base}/console/enterprises/{eid}/config/models",
-                    headers=headers,
+                    headers=cn_model_headers(account, enterprise_id=eid),
                 )
-                if resp.status_code == 200:
-                    parsed = resp.json()
-                    if isinstance(parsed, list):
-                        enterprise = parsed
+                ent_data = self._unwrap_envelope(resp)
+                if isinstance(ent_data, list):
+                    enterprise = ent_data
+            except UpstreamError as err:
+                if err.kind in (UpstreamErrorKind.AUTH, UpstreamErrorKind.SESSION_DEAD):
+                    raise
             except Exception:
                 pass
 
-        by_id_cn: dict[str, dict[str, Any]] = {}
-        selected_cn: list[str] = []
-        agents = product.get("agents")
-        if isinstance(agents, list):
-            for ag in agents:
-                if isinstance(ag, dict) and ag.get("name") == "cli" and isinstance(ag.get("models"), list):
-                    selected_cn = [str(mid) for mid in ag["models"] if isinstance(mid, str) and mid]
-                    break
-        models_cn = product.get("models")
-        for rows, add_chat_tags in ((models_cn, False), (enterprise, True)):
-            if not isinstance(rows, list):
-                continue
-            for row in rows:
-                if not isinstance(row, dict):
-                    continue
-                mid = str(row.get("id") or "").strip()
-                if not mid:
-                    continue
-                by_id_cn[mid] = {**by_id_cn.get(mid, {}), **row}
-                tags = row.get("tags")
-                if not selected_cn and not add_chat_tags:
-                    selected_cn.append(mid)
-                elif add_chat_tags and isinstance(tags, list) and "chat" in tags and mid not in selected_cn:
-                    selected_cn.insert(0, mid)
-        if not selected_cn:
-            selected_cn = list(by_id_cn.keys())
-
-        out_cn: list[ModelDescriptor] = []
-        for mid in dict.fromkeys(selected_cn):
-            m = by_id_cn.get(mid)
-            if not m or m.get("disabled"):
-                continue
-            effs_raw = (m.get("reasoning") or {}).get("supportedEfforts") if isinstance(m.get("reasoning"), dict) else None
-            effs = [str(v) for v in effs_raw if isinstance(v, str)] if isinstance(effs_raw, (list, tuple)) else []
-            ctx_win = int(m.get("maxInputTokens") or 0) or None
-            max_out = int(m.get("maxOutputTokens") or 0) or None
-            self._dynamic_meta[("cn", mid)] = {"efforts": effs, "context": ctx_win}
-            out_cn.append(
-                ModelDescriptor(
-                    id=f"cn:{mid}",
-                    display_name=str(m.get("name") or mid),
-                    region="cn",
-                    context_window=ctx_win,
-                    max_output_tokens=max_out,
-                    supports_tools=True,
-                    supports_reasoning=bool(effs),
-                    reasoning_efforts=effs,
-                    is_free_model=self.is_free_model(mid),
-                    description=str(m.get("descriptionZh") or m.get("descriptionEn") or m.get("description") or ""),
-                    aliases=[mid],
-                )
-            )
-        return out_cn
+        if product_error is not None and not enterprise:
+            raise product_error
+        return self._build_model_descriptors("cn", product, enterprise)
 
     async def prepare_request(
         self, account: AccountContext, req: CanonicalChatRequest
