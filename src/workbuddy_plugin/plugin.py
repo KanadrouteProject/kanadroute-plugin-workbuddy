@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 import time
 import uuid
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -67,6 +69,7 @@ from .payload import (
     normalize_reasoning_effort,
     normalize_roles,
     normalize_tool_choice,
+    normalize_tool_messages,
     sanitize_messages,
 )
 
@@ -723,7 +726,7 @@ class WorkBuddyPlugin(ProviderPlugin):
 
         obj: dict[str, Any] = {
             "model": bare_model,
-            "messages": [dict(m) for m in req.messages],
+            "messages": copy.deepcopy(req.messages),
             "stream": True,
         }
         if req.tools:
@@ -741,6 +744,7 @@ class WorkBuddyPlugin(ProviderPlugin):
 
         normalize_tool_choice(obj)
         normalize_roles(obj)
+        normalize_tool_messages(obj)
         if meta and meta.get("efforts"):
             normalize_reasoning_effort(obj, meta["efforts"])
         if meta and meta.get("context"):
@@ -800,6 +804,16 @@ class WorkBuddyPlugin(ProviderPlugin):
                 model_id=model_id,
                 raw_passthrough=True,
                 raw_body=raw_bytes,
+            )
+        if code == 11148:
+            return UpstreamError(
+                UpstreamErrorKind.BAD_PARAMS,
+                text[:300],
+                http_status=http_status or 400,
+                upstream_code="11148",
+                model_id=model_id,
+                retry_action="abort",
+                skip_cooldown=True,
             )
         if code == FINGERPRINT_CODE or "请求不合法" in text:
             return UpstreamError(
@@ -1321,26 +1335,98 @@ class WorkBuddyPlugin(ProviderPlugin):
         cfg = self.ctx.get_config()
         accounts = await self.ctx.get_accounts(enabled_only=True)
         done = 0
+        failed = 0
+        errors: list[dict[str, str]] = []
         for acc in accounts:
             if acc.reauth_required:
                 continue
             glb = is_global_account(acc)
+            cur = acc
             if job_id == "checkin":
+                if not cur.checkin_enabled:
+                    continue
                 if (glb and not getattr(cfg, "checkin_enabled_global", True)) or (not glb and not getattr(cfg, "checkin_enabled_cn", True)):
                     continue
-                res = await self.execute_action("checkin", acc, {})
-                if res.state_patch:
-                    await self.ctx.update_account_state(acc.id, res.state_patch)
-                if not glb and getattr(cfg, "auto_travel_after_checkin", True):
-                    tr = await self._travel_once(acc)
-                    if tr.state_patch:
-                        await self.ctx.update_account_state(acc.id, tr.state_patch)
-                done += 1
+                try:
+                    if self.account_needs_refresh(cur, 300):
+                        ref = await self.refresh_account(cur, force=False)
+                        if ref.updated and ref.secrets:
+                            await self.ctx.save_account_secrets(cur.id, ref.secrets, increment_generation=True)
+                            cur = replace(cur, secrets=dict(ref.secrets), cred_generation=cur.cred_generation + 1)
+                        elif ref.mark_reauth:
+                            await self.ctx.mark_account_reauth(
+                                cur.id,
+                                "refresh_failed",
+                                ref.error or "checkin pre-refresh failed",
+                                expected_generation=cur.cred_generation,
+                            )
+                            failed += 1
+                            errors.append({"account_id": cur.id, "error": ref.error or "checkin pre-refresh failed"})
+                            continue
+                    try:
+                        res = await self.execute_action("checkin", cur, {})
+                    except UpstreamError as err:
+                        if err.kind != UpstreamErrorKind.AUTH:
+                            raise
+                        ref = await self.refresh_account(cur, force=True)
+                        if ref.updated and ref.secrets:
+                            await self.ctx.save_account_secrets(cur.id, ref.secrets, increment_generation=True)
+                            cur = replace(cur, secrets=dict(ref.secrets), cred_generation=cur.cred_generation + 1)
+                            res = await self.execute_action("checkin", cur, {})
+                        elif ref.mark_reauth:
+                            await self.ctx.mark_account_reauth(
+                                cur.id,
+                                "refresh_failed",
+                                ref.error or "checkin auth refresh failed",
+                                expected_generation=cur.cred_generation,
+                            )
+                            raise
+                        else:
+                            raise
+                    if res.state_patch:
+                        await self.ctx.update_account_state(cur.id, res.state_patch)
+                    if not glb and getattr(cfg, "auto_travel_after_checkin", True):
+                        try:
+                            tr = await self._travel_once(cur)
+                            if tr.state_patch:
+                                await self.ctx.update_account_state(cur.id, tr.state_patch)
+                        except Exception as travel_exc:
+                            self.ctx.logger.warning(
+                                "WorkBuddy travel failed for account %s: %s",
+                                cur.id,
+                                travel_exc,
+                            )
+                    done += 1
+                except Exception as exc:
+                    failed += 1
+                    errors.append({"account_id": cur.id, "error": str(exc)[:200]})
+                    self.ctx.logger.warning(
+                        "WorkBuddy scheduled checkin failed for account %s: %s",
+                        cur.id,
+                        exc,
+                    )
             elif job_id == "keepalive":
-                res = await self.refresh_account(acc, force=True)
-                if res.updated and res.secrets:
-                    await self.ctx.save_account_secrets(acc.id, res.secrets, increment_generation=True)
-                elif res.mark_reauth:
-                    await self.ctx.mark_account_reauth(acc.id, "refresh_failed", res.error or "keepalive failed", expected_generation=acc.cred_generation)
-                done += 1
-        return {"processed": done}
+                try:
+                    res = await self.refresh_account(cur, force=True)
+                    if res.updated and res.secrets:
+                        await self.ctx.save_account_secrets(cur.id, res.secrets, increment_generation=True)
+                    elif res.mark_reauth:
+                        await self.ctx.mark_account_reauth(
+                            cur.id,
+                            "refresh_failed",
+                            res.error or "keepalive failed",
+                            expected_generation=cur.cred_generation,
+                        )
+                    done += 1
+                except Exception as exc:
+                    failed += 1
+                    errors.append({"account_id": cur.id, "error": str(exc)[:200]})
+                    self.ctx.logger.warning(
+                        "WorkBuddy scheduled keepalive failed for account %s: %s",
+                        cur.id,
+                        exc,
+                    )
+        result: dict[str, Any] = {"processed": done, "failed": failed}
+        if errors:
+            result["errors"] = errors
+        return result

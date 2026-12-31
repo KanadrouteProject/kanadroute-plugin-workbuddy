@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
@@ -52,6 +53,198 @@ def normalize_roles(obj: dict[str, Any]) -> None:
     for m in obj.get("messages") or []:
         if isinstance(m, dict) and str(m.get("role", "")).strip().lower() == "developer":
             m["role"] = "system"
+
+
+def _coerce_tool_content(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        text_parts = [
+            str(p.get("text", ""))
+            for p in content
+            if isinstance(p, dict)
+            and p.get("type") in (None, "text", "input_text", "output_text")
+            and isinstance(p.get("text"), str)
+        ]
+        if text_parts:
+            return "\n".join(text_parts)
+        return json.dumps(content, ensure_ascii=False)
+    return json.dumps(content, ensure_ascii=False)
+
+
+def _coerce_content_text(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            str(p.get("text", ""))
+            for p in content
+            if isinstance(p, dict)
+            and p.get("type") in (None, "text", "input_text", "output_text")
+            and isinstance(p.get("text"), str)
+        )
+    return str(content)
+
+
+def _clean_tool_calls(raw_tcs: Any, msg_idx: int) -> list[dict[str, Any]]:
+    if not isinstance(raw_tcs, list):
+        return []
+    cleaned: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for j, tc in enumerate(raw_tcs):
+        if not isinstance(tc, dict):
+            continue
+        tc_id = str(tc.get("id") or "").strip() or f"call_auto_{msg_idx}_{j}"
+        if tc_id in seen_ids:
+            continue
+        seen_ids.add(tc_id)
+        fn_raw = tc.get("function")
+        fn = dict(fn_raw) if isinstance(fn_raw, dict) else {}
+        fn_name = str(fn.get("name") or "")
+        fn_args = fn.get("arguments")
+        if fn_args is None:
+            fn_args_str = "{}"
+        elif isinstance(fn_args, str):
+            fn_args_str = fn_args
+        else:
+            fn_args_str = json.dumps(fn_args, ensure_ascii=False)
+        fn["name"] = fn_name
+        fn["arguments"] = fn_args_str
+        entry = dict(tc)
+        entry["id"] = tc_id
+        entry["type"] = str(entry.get("type") or "function")
+        entry["function"] = fn
+        cleaned.append(entry)
+    return cleaned
+
+
+def _merge_assistant_tool_messages(group: list[dict[str, Any]]) -> dict[str, Any]:
+    if len(group) == 1:
+        return group[0]
+    merged = dict(group[0])
+    contents: list[str] = []
+    merged_tcs: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for msg in group:
+        text = _coerce_content_text(msg.get("content")).strip()
+        if text:
+            contents.append(text)
+        for tc in msg.get("tool_calls") or []:
+            tc_id = str(tc.get("id") or "")
+            if tc_id and tc_id in seen_ids:
+                continue
+            if tc_id:
+                seen_ids.add(tc_id)
+            merged_tcs.append(tc)
+    merged["content"] = "\n".join(contents) if contents else (group[0].get("content") if group[0].get("content") is None else "")
+    merged["tool_calls"] = merged_tcs
+    return merged
+
+
+def normalize_tool_messages(obj: dict[str, Any]) -> None:
+    """Repair mismatched/split/orphaned tool_calls and tool results for strict upstream models (e.g. Kimi 11148)."""
+    raw_messages = obj.get("messages")
+    if not isinstance(raw_messages, list):
+        return
+
+    # Step A: normalize per-message shapes
+    cleaned: list[dict[str, Any]] = []
+    for idx, msg in enumerate(raw_messages):
+        if not isinstance(msg, dict):
+            continue
+        item = dict(msg)
+        role = str(item.get("role") or "").strip().lower()
+        if role == "assistant":
+            if "tool_calls" in item:
+                tcs = _clean_tool_calls(item.get("tool_calls"), idx)
+                if tcs:
+                    item["tool_calls"] = tcs
+                else:
+                    item.pop("tool_calls", None)
+        elif role == "tool":
+            item["tool_call_id"] = str(item.get("tool_call_id") or "").strip()
+            item["content"] = _coerce_tool_content(item.get("content"))
+        cleaned.append(item)
+
+    # Step B: enforce strict 1-to-1 assistant(tool_calls) <-> tool result pairing
+    out: list[dict[str, Any]] = []
+    i = 0
+    n = len(cleaned)
+    while i < n:
+        msg = cleaned[i]
+        role = str(msg.get("role") or "").strip().lower()
+
+        # Drop orphan tool messages outside any assistant(tool_calls) block
+        if role == "tool":
+            i += 1
+            continue
+
+        if role == "assistant" and msg.get("tool_calls"):
+            # Collect consecutive assistant(tool_calls) entries
+            j = i
+            while j < n:
+                cand = cleaned[j]
+                if str(cand.get("role") or "").strip().lower() == "assistant" and cand.get("tool_calls"):
+                    j += 1
+                else:
+                    break
+            asst_run = cleaned[i:j]
+
+            # Collect immediately following tool result entries
+            k = j
+            tool_by_id: dict[str, dict[str, Any]] = {}
+            while k < n and str(cleaned[k].get("role") or "").strip().lower() == "tool":
+                tmsg = cleaned[k]
+                tid = str(tmsg.get("tool_call_id") or "").strip()
+                if tid and tid not in tool_by_id:
+                    tool_by_id[tid] = tmsg
+                k += 1
+
+            # Group consecutive assistant entries that have results in tool_by_id into one merged turn;
+            # keep earlier unanswered assistant entries separate so each gets synthetic results cleanly.
+            grouped_assts: list[dict[str, Any]] = []
+            if len(asst_run) > 1:
+                answered_buf: list[dict[str, Any]] = []
+                for amsg in asst_run:
+                    has_answer = any(str(tc.get("id") or "") in tool_by_id for tc in (amsg.get("tool_calls") or []))
+                    if has_answer:
+                        answered_buf.append(amsg)
+                    else:
+                        if answered_buf:
+                            grouped_assts.append(_merge_assistant_tool_messages(answered_buf))
+                            answered_buf = []
+                        grouped_assts.append(amsg)
+                if answered_buf:
+                    grouped_assts.append(_merge_assistant_tool_messages(answered_buf))
+            else:
+                grouped_assts = asst_run
+
+            for amsg in grouped_assts:
+                out.append(amsg)
+                for tc in amsg.get("tool_calls") or []:
+                    tc_id = str(tc.get("id") or "")
+                    matched = tool_by_id.pop(tc_id, None)
+                    if matched is not None:
+                        out.append(matched)
+                    else:
+                        out.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc_id,
+                                "content": "[Tool execution cancelled or result unavailable]",
+                            }
+                        )
+            i = k
+            continue
+
+        out.append(msg)
+        i += 1
+
+    obj["messages"] = out
 
 
 def normalize_reasoning_effort(obj: dict[str, Any], supported: list[str] | tuple[str, ...]) -> None:
@@ -124,12 +317,21 @@ def apply_official_prompt(obj: dict[str, Any], text: str) -> bool:
         content = item.get("content")
         if isinstance(content, str) and (content.startswith(prompt) or marker in content):
             return False
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") in (None, "text"):
+                    text_body = part.get("text")
+                    if isinstance(text_body, str) and (text_body.startswith(prompt) or marker in text_body):
+                        return False
 
     first = messages[0] if messages else None
     if isinstance(first, dict) and str(first.get("role") or "").strip().lower() == "system":
         content = first.get("content")
         if isinstance(content, str) and content.strip():
             first["content"] = prompt + "\n\n" + content
+            return True
+        if isinstance(content, list):
+            content.insert(0, {"type": "text", "text": prompt})
             return True
         first["content"] = prompt
         return True
